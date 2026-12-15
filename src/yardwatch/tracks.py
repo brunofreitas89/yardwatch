@@ -345,11 +345,15 @@ class TrackStore:
                 )
         return refused
 
-    def delete(self, visit_ids: Iterable[str]) -> None:
-        """Delete visits with their positions, e.g. of a person to be forgotten."""
+    def delete(self, visit_ids: Iterable[str]) -> bool:
+        """Delete visits with their positions, e.g. of a person to be forgotten. False if
+        another program is reading, so that traces stay in the -wal file until prune()."""
         with self._write():
             self._db.executemany("DELETE FROM visits WHERE visit_id = ?", [(v,) for v in visit_ids])
-        self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")  # or they stay readable in the -wal file
+        return self._checkpoint()
+
+    def _checkpoint(self) -> bool:
+        return not self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
 
     def prune(self, retention_days: float, now: float | None = None, keep_views: Collection[int] = ()) -> int:
         """Delete visits older than `retention_days`, and views nothing uses any
@@ -373,6 +377,7 @@ class TrackStore:
         for (name,) in old:
             if name:
                 (self.folder / name).unlink(missing_ok=True)
+        self._checkpoint()  # also finishes what delete() could not
         return deleted
 
     # -- views and calibrations ----------------------------------------------

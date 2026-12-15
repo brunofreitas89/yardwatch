@@ -73,12 +73,11 @@ def _list(store: PeopleStore, cfg: AppConfig) -> None:
 
 def _show(store: PeopleStore, cfg: AppConfig, person: Person, first: date, last: date) -> None:
     def inside(links):
-        return [v for v in links if first <= v.start.date() <= last]
+        return [v for v in links if first <= v.end.date() <= last]  # like the events and the daily report
 
     period = f"{first:%Y-%m-%d}" + (f" to {last:%Y-%m-%d}" if first != last else "")
     visits, possible = inside(store.visits_of(person.id)), inside(store.possible_visits(person.id))
-    # An event is filed under the day the visit ended, so look one day further.
-    ended = _ended_visits(cfg, _days(first, last + timedelta(days=1)))
+    ended = _ended_visits(cfg, _days(first, last))
     distances = walked_distances(cfg.movement.folder, [v.visit_id for v in [*visits, *possible]])
 
     def details(link: Link) -> dict:
@@ -112,8 +111,8 @@ def _show(store: PeopleStore, cfg: AppConfig, person: Person, first: date, last:
               + "   If not: yardwatch-people different NUMBER " + str(person.id))
 
 
-def _forget(store: PeopleStore, cfg: AppConfig, person: Person, yes: bool, clips: bool) -> int:
-    visits, possible = store.visits_of(person.id), store.possible_visits(person.id)
+def _files(cfg: AppConfig, visits: list[Link]) -> tuple[list[Path], list[Path]]:
+    """(thumbnails, alarm snapshots and clips) of these visits, from the event log."""
     ids = {v.visit_id for v in visits}
     days = sorted({d for v in visits for d in (v.start.date(), v.end.date() + timedelta(days=1), v.end.date())})
     thumbnails, snapshots, videos = [], [], []
@@ -125,7 +124,12 @@ def _forget(store: PeopleStore, cfg: AppConfig, person: Person, yes: bool, clips
                 snapshots.append(Path(e["snapshot"]))
             elif e["type"] == "clip_saved" and ids & set(e.get("visits") or []) and e.get("clip"):
                 videos.append(Path(e["clip"]))
-    footage = [p for p in dict.fromkeys([*snapshots, *videos]) if p.exists()]
+    return thumbnails, [p for p in dict.fromkeys([*snapshots, *videos]) if p.exists()]
+
+
+def _forget(store: PeopleStore, cfg: AppConfig, person: Person, yes: bool, clips: bool) -> int:
+    visits = store.visits_of(person.id)
+    footage = _files(cfg, visits)[1]
     print(f"This deletes {person.label}: {len(visits)} visits with their pictures, vectors and walked paths. "
           "It can't be undone.")
     if footage:
@@ -139,21 +143,44 @@ def _forget(store: PeopleStore, cfg: AppConfig, person: Person, yes: bool, clips
         except EOFError:
             print("\nNothing deleted. Add --yes to delete without asking.")
             return 1
-    store.forget(person.id)
-    problems = []
-    try:
-        with TrackStore(cfg.movement.folder) as tracks:
-            tracks.delete(ids)
-    except FileNotFoundError:
-        pass
-    except (sqlite3.Error, RuntimeError) as e:
-        problems.append(f"their walked paths in {cfg.movement.folder}: {e}")
-    for path in [*thumbnails, *(footage if clips else [])]:
+    # The person goes last, so that after a problem the same command can be run again. Visits
+    # are looked up anew, because yardwatch may have added one in the meantime.
+    while True:
+        traces = False
+        if store.find(person.id) is None:
+            print(f"Error: {person.label} is gone already, maybe merged into somebody else. `yardwatch-people` "
+                  "lists everybody", file=sys.stderr)
+            return 1
+        visits, possible = store.visits_of(person.id), store.possible_visits(person.id)
+        thumbnails, footage = _files(cfg, visits)
+        problems = []
         try:
-            path.unlink(missing_ok=True)
-        except OSError as e:
-            problems.append(f"{path}: {e.strerror}")
-    print(f"Deleted {person.label}.")
+            with TrackStore(cfg.movement.folder) as tracks:
+                traces = not tracks.delete(v.visit_id for v in visits)
+        except FileNotFoundError:
+            pass
+        except (sqlite3.Error, OSError, RuntimeError) as e:
+            problems.append(f"their walked paths in {cfg.movement.folder}: {e}")
+        for path in [*thumbnails, *(footage if clips else [])]:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as e:
+                problems.append(f"{path}: {e.strerror}")
+        if not problems:
+            try:
+                if not store.forget(person.id, {v.visit_id for v in visits}):
+                    continue
+            except (sqlite3.Error, OSError) as e:
+                problems.append(f"their pictures and vectors in {cfg.people.folder}: {e}")
+        break
+    if problems:
+        for problem in problems:
+            print(f"Could not delete {problem}", file=sys.stderr)
+        print(f"{person.label} is NOT completely deleted. Run the same command again to delete the rest.",
+              file=sys.stderr)
+        return 1
+    traces |= store.traces_left
+    print(f"Deleted {person.label}, {len(visits)} visits.")
     if footage and not clips:
         print("Still there:\n" + "\n".join(f"  {p}" for p in footage))
     if possible:
@@ -161,9 +188,14 @@ def _forget(store: PeopleStore, cfg: AppConfig, person: Person, yes: bool, clips
               + "\n".join(f"  {v.visit_id}  {v.who()}" for v in store.links([p.visit_id for p in possible]).values()))
     print("The event log keeps the times and areas of the visits, without pictures. Pictures you made with "
           "yardwatch-map, and reports you saved, are not changed.")
-    for problem in problems:
-        print(f"Could not delete {problem}", file=sys.stderr)
-    return 1 if problems else 0
+    return _traces_notice() if traces else 0
+
+
+def _traces_notice() -> int:
+    print("NOT finished yet: another program is reading the database, so traces of the deleted data are still in "
+          "its -wal file. A running yardwatch clears them within the hour, otherwise yardwatch does when it next "
+          "starts.", file=sys.stderr)
+    return 1
 
 
 def _visit_span(cfg: AppConfig, visit_id: str) -> tuple[float, float] | None:
@@ -249,8 +281,13 @@ def _run(args: argparse.Namespace, cfg: AppConfig, store: PeopleStore) -> int:
     elif args.command == "forget":
         return _forget(store, cfg, _person(store, args.person), args.yes, args.clips)
     elif args.command == "delete-faces":
-        print(f"Deleted the face data of {store.delete_faces()} visits. Faces are "
-              + ("still on: set people.faces to false in config.yaml." if cfg.people.faces else "off."))
+        print(f"Deleted the face data of {store.delete_faces()} visits. If yardwatch is running, it saves no more "
+              "faces until it is restarted.")
+        if cfg.people.faces:
+            print("Faces are still on in config.yaml, so it will after a restart. To stop that, set people.faces "
+                  "to false.")
+        if store.traces_left:
+            return _traces_notice()
     return 0
 
 

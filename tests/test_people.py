@@ -85,9 +85,27 @@ def test_doubts_make_it_possible_at_most(mine, theirs):
     assert decide(Look(ANNA, **mine), 0, 0, [known(1, ANNA, **theirs)]).outcome == POSSIBLE
 
 
-def test_height_is_not_held_against_anybody_within_its_error():
-    assert decide(Look(ANNA, height=Height(1.70, 0.09)), 0, 0,
-                  [known(1, ANNA, height=Height(1.95, 0.09))]).outcome == SAME
+def test_an_uncertain_height_counts_as_much_as_a_certain_one():
+    tall = known(1, ANNA, height=Height(1.95, 0.09))
+    assert decide(Look(ANNA, height=Height(1.60, 0.09)), 0, 0, [tall]).outcome == POSSIBLE
+    assert decide(Look(ANNA, height=Height(1.80, 0.09)), 0, 0, [tall]).outcome == SAME
+
+
+def test_height_is_compared_with_every_visit_of_the_person():
+    visits = [known(1, ANNA, height=Height(1.50, 0.03)), known(1, ANNA), known(1, None, height=Height(1.50, 0.03))]
+    for some in (visits[:2], visits[1:]):
+        d = decide(Look(ANNA, height=Height(1.95, 0.03)), 0, 0, some)
+        assert d.outcome == POSSIBLE and d.candidates[0].note == "different height"
+    face = vec(0, 0, 1)
+    assert decide(Look(BEN, face, Height(1.95, 0.03)), 0, 0,
+                  [known(1, ANNA, face=face, height=Height(1.50, 0.03))]).outcome == POSSIBLE
+
+
+def test_seen_together_but_never_apart_is_possible_at_most():
+    face = vec(0, 0, 1)
+    for look, before in ((Look(ANNA), known(1, ANNA)), (Look(BEN, face), known(1, ANNA, face=face))):
+        assert decide(look, 0, 0, [before]).outcome == SAME
+        assert decide(look, 0, 0, [before], unsure={1}).outcome == POSSIBLE
 
 
 def test_faces_outrank_clothes():
@@ -183,7 +201,8 @@ def test_owner_corrections_last(store):
     moved = store.move("v2", None)
     assert moved.id == 2 and store.links(["v2"])["v2"].why() == "set by owner"
     assert add(store, "v2", ANNA) is None  # seeing the same visit again changes nothing
-    assert store.links(["v2"])["v2"].person.id == 2
+    again = store.links(["v2"])["v2"]
+    assert again.person.id == 2 and again.picture.exists()
     # Both look like the next visitor now, so it isn't given to either.
     assert add(store, "v3", ANNA, 2).outcome == POSSIBLE
 
@@ -225,7 +244,7 @@ def test_forget_leaves_no_trace_and_no_number_to_reuse(store):
     picture = store.links(["v1"])["v1"].picture
     raw = lambda: b"".join(p.read_bytes() for p in store.folder.glob("people.db*"))  # noqa: E731
     assert body.tobytes()[:64] in raw() and b"Zebulon" in raw()
-    assert store.forget(1) == ["v1"]
+    assert store.forget(1) and not store.traces_left
     assert body.tobytes()[:64] not in raw() and b"Zebulon" not in raw() and not picture.exists()
     assert add(store, "v3", body, 1).person.id == 3
     store.forget(3)
@@ -265,6 +284,107 @@ def test_delete_faces(store):
 def test_vectors_of_another_model_are_not_compared(store):
     add(store, "v1", ANNA)
     assert store.add(SeenVisit("v2", NOON, NOON, Look(ANNA), "newer model")).outcome == NEW
+
+
+def raw(folder):
+    return b"".join(p.read_bytes() for p in folder.glob("*.db*"))
+
+
+def test_traces_kept_by_a_reader_are_reported_and_cleared_later(store):
+    body = features.unit(np.random.default_rng(0).normal(size=256))
+    add(store, "v1", body)
+    reader = sqlite3.connect(store.path, isolation_level=None)
+    reader.execute("BEGIN")
+    reader.execute("SELECT * FROM visits").fetchall()
+    store._db.execute("PRAGMA busy_timeout = 50")
+    assert store.forget(1) and store.traces_left
+    reader.execute("COMMIT")
+    assert body.tobytes()[:64] in raw(store.folder)
+    assert store.prune(30) == 0  # nothing old, but it finishes the job
+    assert body.tobytes()[:64] not in raw(store.folder)
+    reader.close()
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_deleted_paths_leave_no_trace(tmp_path, busy):
+    with TrackStore(tmp_path, create=True) as tracks:
+        view = tracks.add_view("device:0", scene())
+        tracks.add(view.id, [VisitPoints("v-secret", 1, NOON, [(NOON, 0.5, 0.5, True)])])
+        reader = sqlite3.connect(tmp_path / "tracks.db", isolation_level=None)
+        if busy:
+            reader.execute("BEGIN")
+            reader.execute("SELECT * FROM visits").fetchall()
+            tracks._db.execute("PRAGMA busy_timeout = 50")
+        assert tracks.delete(["v-secret"]) is not busy
+        if busy:
+            reader.execute("COMMIT")
+            assert b"v-secret" in raw(tmp_path)
+            tracks.prune(1e6)
+        assert b"v-secret" not in raw(tmp_path)
+        reader.close()
+
+
+def test_forget_keeps_the_person_until_all_is_gone(store):
+    add(store, "v1", ANNA)
+    add(store, "v2", ANNA, 1)
+    assert store.forget(1, {"v1"}) is False and len(store.visits_of(1)) == 2
+    folder = store.folder / "pictures"
+    folder.chmod(0o500)
+    try:
+        with pytest.raises(OSError):
+            store.forget(1, {"v1", "v2"})
+    finally:
+        folder.chmod(0o700)
+    assert len(store.visits_of(1)) == 2
+    assert store.forget(1, {"v1", "v2"}) and store.find(1) is None and not list(folder.iterdir())
+
+
+def test_moving_one_visit_leaves_the_others_possible(store):
+    add(store, "v1", ANNA)
+    add(store, "v2", like(MAYBE), 1)
+    add(store, "v3", like(MAYBE), 2)
+    assert [v.visit_id for v in store.possible_visits(1)] == ["v2", "v3"]
+    store.move("v2", 1)
+    assert [v.visit_id for v in store.possible_visits(1)] == ["v3"]
+    assert store.links(["v3"])["v3"].who() == "person 2 (possibly person 1)"
+    store.move("v3", 1)
+    assert store.possible_visits(1) == [] and len(store.visits_of(1)) == 3
+
+
+def test_moving_the_last_visit_takes_possibilities_along(store):
+    add(store, "v1", BEN)
+    add(store, "v2", ANNA)
+    add(store, "v3", like(MAYBE), 1)
+    store.move("v2", 1)
+    assert [v.visit_id for v in store.possible_visits(1)] == ["v3"]
+
+
+def test_moving_to_somebody_new_says_they_differ(store):
+    add(store, "v1", ANNA)
+    add(store, "v2", ANNA, 1)
+    store.move("v2", None)  # person 2, so not person 1
+    add(store, "v3", like(MAYBE), 2)  # person 3, possibly 1 or 2
+    store.merge(3, 2)
+    assert store.links(["v3"])["v3"].who() == "person 2" and store.possible_visits(1) == []
+
+
+def test_height_of_a_visit_without_clear_pictures_counts_too(store):
+    store.add(SeenVisit("v1", NOON, NOON, Look(height=Height(1.50, 0.03)), outcome=UNCLEAR))
+    add(store, "v2", ANNA, 1)
+    store.move("v1", 1)
+    assert store.add(SeenVisit("v3", NOON, NOON, Look(ANNA, height=Height(1.95, 0.03)), "m")).outcome == POSSIBLE
+
+
+def test_database_from_before_unsure_pairs_is_upgraded(tmp_path, monkeypatch):
+    from yardwatch import people
+
+    with monkeypatch.context() as m:
+        m.setattr(people, "MIGRATIONS", people.MIGRATIONS[:1])
+        m.setattr(PeopleStore, "_last_faces_deleted", lambda self: 0)
+        with PeopleStore(tmp_path / "people", create=True) as s:
+            s._db.execute("INSERT INTO together VALUES ('v1', 'v2', 0)")
+    with PeopleStore(tmp_path / "people") as s:
+        assert s.schema_version == 2 and s.in_view_together(["v1"], ["v2"])
 
 
 # -- collecting in the main loop ---------------------------------------------
@@ -353,7 +473,107 @@ def test_one_person_detected_twice_is_not_called_two(tmp_path, colours):
     loop.run(4, (3, 300, RED))
     loop.rec.close()
     with PeopleStore(loop.cfg.folder) as s:
-        assert s._db.execute("SELECT count(*) FROM together").fetchone()[0] == 0
+        assert s._db.execute("SELECT count(*) FROM together WHERE sure").fetchone()[0] == 0
+    assert loop.links()[-1].person.id == 1 and loop.links()[-1].outcome == SAME
+
+
+@pytest.mark.parametrize("apart", [False, True])
+def test_two_alike_behind_each_other_are_possible_at_most(tmp_path, colours, apart):
+    loop = Loop(tmp_path)
+    loop.run(4, (1, 300, RED))
+    if apart:
+        loop.run(1, (1, 300, RED), (2, 500, RED))
+    loop.run(6, (1, 300, RED), (2, 360, RED))  # the boxes share 45%
+    loop.run(4, (2, 360, RED))
+    loop.rec.close()
+    first, second = loop.links()
+    assert first.person != second.person
+    assert (second.outcome, len(second.maybe)) == ((NEW, 0) if apart else (POSSIBLE, 1))
+    with PeopleStore(loop.cfg.folder) as s:  # the owner can join them, unless they were seen apart
+        if apart:
+            with pytest.raises(ValueError, match="at the same time"):
+                s.merge(2, 1)
+        else:
+            s.merge(2, 1)
+
+
+def test_names_stay_out_of_the_log(tmp_path, colours, caplog):
+    caplog.set_level(logging.INFO)
+    with PeopleStore(tmp_path / "people", create=True) as s:
+        add(s, "v1", ByColour()(np.full((9, 9, 3), RED, np.uint8)), at=-1)
+        s._db.execute("UPDATE vectors SET model = 'colour'")
+        s.name(1, "Zebulon")
+    loop = Loop(tmp_path)
+    loop.run(4, (1, 300, RED))
+    loop.rec.close()
+    assert "person 1" in caplog.text and "Zebulon" not in caplog.text
+
+
+def test_dark_pictures_make_a_match_possible_at_most(tmp_path, colours):
+    dim = tuple(c // 4 for c in RED)
+    loop = Loop(tmp_path)
+    loop.run(4, (1, 300, dim))
+    loop.run(8)
+    loop.run(4, (2, 300, dim))
+    loop.rec.close()
+    assert [v.outcome for v in loop.links()] == [NEW, POSSIBLE]
+    assert "too dark" in loop.links()[1].why()
+
+
+def test_pictures_of_covered_people_are_not_used(tmp_path, colours):
+    loop = Loop(tmp_path)
+    loop.run(4, (1, 300, RED), (2, 380, BLUE))  # 27% of the box is somebody else
+    assert [len(o.pictures) for o in loop.rec._open.values()] == [0, 0]
+    loop.run(4, (1, 300, RED), (2, 600, BLUE))
+    assert all(o.pictures for o in loop.rec._open.values())
+    loop.rec.close()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_old_data_goes_even_when_switched_off(tmp_path, colours, enabled):
+    cfg = PeopleConfig(folder=tmp_path / "people", enabled=enabled)
+    with PeopleStore(cfg.folder, create=True) as s:
+        add(s, "v1", ANNA, at=-24 * 90)
+        add(s, "v2", BEN)
+    loop = Loop(tmp_path, cfg)
+    loop.run(1 if enabled else 4, (1, 300, RED))
+    loop.rec.close()
+    assert "v1" not in [v.visit_id for v in loop.links()]
+    if not enabled:
+        assert [v.visit_id for v in loop.links()] == ["v2"]
+
+
+def test_deleted_faces_stay_away_while_yardwatch_runs(tmp_path, colours, monkeypatch):
+    class Face(ByColour):
+        model = "face"
+
+    monkeypatch.setattr(recognise, "FaceEncoder", Face)
+    cfg = PeopleConfig(folder=tmp_path / "people", faces=True)
+
+    def faces():
+        with PeopleStore(cfg.folder) as s:
+            return s._db.execute("SELECT count(*) FROM vectors WHERE kind = 'face'").fetchone()[0]
+
+    def visit(loop, track):
+        loop.run(4, (track, 300, RED))
+        loop.run(8)
+        deadline = time.monotonic() + 10
+        while len(loop.links()) < track and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+    loop = Loop(tmp_path, cfg)
+    visit(loop, 1)
+    assert faces() == 1
+    with PeopleStore(cfg.folder) as s:
+        assert s.delete_faces() == 1
+    visit(loop, 2)
+    loop.rec.close()
+    assert len(loop.links()) == 2 and faces() == 0
+    later = Loop(tmp_path, cfg)  # after a restart the setting counts again
+    later.ts = 60.0
+    later.run(4, (3, 300, RED))
+    later.rec.close()
+    assert faces() == 1
 
 
 def test_tracker_swap_is_not_given_to_anybody(tmp_path, colours):
@@ -489,6 +709,20 @@ def test_download_with_a_wrong_checksum_is_not_used(tmp_path, monkeypatch):
     assert features.fetch(good, tmp_path).read_bytes() == b"weights"
 
 
+def test_body_model_is_given_rgb():
+    given = []
+
+    class Session:
+        def run(self, _, inputs):
+            given.append(inputs["x"])
+            return [np.ones((1, 4), np.float32)]
+
+    encode = features.BodyEncoder.__new__(features.BodyEncoder)  # without loading the model
+    encode._session, encode._input = Session(), "x"
+    encode(np.full((50, 20, 3), (10, 20, 30), np.uint8))  # blue, green, red
+    assert given[0].shape == (1, 3, 256, 128) and given[0][0, :, 0, 0].tolist() == [30, 20, 10]
+
+
 @pytest.mark.skipif(not (ROOT / "models" / features.BODY.name).exists(), reason="model not downloaded")
 def test_real_model_tells_people_apart(monkeypatch):
     from ultralytics.utils import ASSETS
@@ -588,6 +822,127 @@ def test_forget_command(site, capsys, monkeypatch):
     assert "Anna" not in tool(site, capsys)[1]
 
 
+def test_forget_includes_a_visit_added_during_the_question(site, capsys, monkeypatch):
+    _, cfg = site
+    start = T0 + timedelta(hours=8)
+    visit = f"v{start:%Y%m%d-%H%M%S}-8"
+    thumb = cfg.recording.folder / "thumbs" / f"{visit}.jpg"
+
+    def answer(_):
+        thumb.write_bytes(b"x")
+        with PeopleStore(cfg.people.folder) as s, TrackStore(cfg.movement.folder) as tracks:
+            link = s.add(SeenVisit(visit, start.timestamp(), start.timestamp() + 30, Look(ANNA), "m", "",
+                                   scene()[:300, :100]))
+            assert link.person.name == "Anna"
+            tracks.add(1, [VisitPoints(visit, 8, start.timestamp(), [(start.timestamp(), 0.2, 0.8, True)])])
+        EventLog(cfg.events.folder).emit("visit_end", start, visit=visit, start=start.isoformat(),
+                                         end=start.isoformat(), duration_s=1.0, thumbnail=str(thumb))
+        return "yes"
+
+    monkeypatch.setattr("builtins.input", answer)
+    code, out = tool(site, capsys, "forget", "Anna")
+    assert code == 0 and "Deleted Anna (person 1), 3 visits" in out and not thumb.exists()
+    with TrackStore(cfg.movement.folder) as tracks:
+        assert tracks.track(visit) is None and len(tracks.tracks(T0.date())) == 2
+
+
+def test_forget_looks_again_if_a_visit_arrives_while_deleting(site, capsys, monkeypatch):
+    _, cfg = site
+    start = T0 + timedelta(hours=8)
+    visit = f"v{start:%Y%m%d-%H%M%S}-8"
+    forget, calls = PeopleStore.forget, []
+
+    def late(self, *args):
+        if not calls:
+            with TrackStore(cfg.movement.folder) as tracks:
+                tracks.add(1, [VisitPoints(visit, 8, start.timestamp(), [(start.timestamp(), 0.2, 0.8, True)])])
+            self.add(SeenVisit(visit, start.timestamp(), start.timestamp(), Look(ANNA), "m"))
+        calls.append(args)
+        return forget(self, *args)
+
+    monkeypatch.setattr(PeopleStore, "forget", late)
+    assert tool(site, capsys, "forget", "Anna", "--yes")[0] == 0 and len(calls) == 2
+    with TrackStore(cfg.movement.folder) as tracks:
+        assert tracks.track(visit) is None
+
+
+def test_forget_can_be_repeated_after_a_problem(site, capsys, monkeypatch):
+    _, cfg = site
+    connect = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: connect(*a, **{**kw, "timeout": 0.05}))
+    other = connect(cfg.movement.folder / "tracks.db", isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    code, out = tool(site, capsys, "forget", "Anna", "--yes")
+    other.execute("ROLLBACK")
+    other.close()
+    assert code == 1 and "Run the same command again" in out and "Deleted Anna" not in out
+    pictures = cfg.people.folder / "pictures"
+    pictures.chmod(0o500)
+    try:
+        code, out = tool(site, capsys, "forget", "Anna", "--yes")
+    finally:
+        pictures.chmod(0o700)
+    assert code == 1 and "NOT completely deleted" in out and "Deleted Anna" not in out
+    assert tool(site, capsys, "forget", "Anna", "--yes")[0] == 0
+    assert len(list(pictures.iterdir())) == 1
+    with TrackStore(cfg.movement.folder) as tracks:
+        assert len(tracks.tracks(T0.date())) == 2
+
+
+@pytest.mark.parametrize("folder, name", [("people", "people.db"), ("movement", "tracks.db")])
+def test_command_says_if_traces_are_left(site, capsys, monkeypatch, folder, name):
+    _, cfg = site
+    connect = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: connect(*a, **{**kw, "timeout": 0.05}))
+    reader = connect(getattr(cfg, folder).folder / name, isolation_level=None)
+    reader.execute("BEGIN")
+    reader.execute("SELECT * FROM visits").fetchall()
+    code, out = tool(site, capsys, "forget", "Anna", "--yes")
+    assert code == 1 and "NOT finished yet" in out
+    if folder == "people":
+        code, out = tool(site, capsys, "delete-faces")
+        assert code == 1 and "NOT finished yet" in out
+    reader.execute("COMMIT")
+    reader.close()
+
+
+def test_delete_faces_command_says_what_happens_next(site, capsys):
+    code, out = tool(site, capsys, "delete-faces")
+    assert code == 0 and "until it is restarted" in out and "still on" not in out
+    site[0].write_text(site[0].read_text().replace("faces: false", "faces: true"))
+    assert "still on in config.yaml" in tool(site, capsys, "delete-faces")[1]
+
+
+def test_only_confirmed_heights_are_shown(site, capsys):
+    with TrackStore(site[1].movement.folder) as tracks:
+        tracks._db.execute("DELETE FROM sightings")
+    code, out = tool(site, capsys)
+    assert code == 0 and "Anna" in out and "m tall" not in out
+
+
+def test_show_and_report_agree_about_a_visit_past_midnight(site, capsys):
+    path, cfg = site
+    end = T0.replace(hour=0, minute=2)
+    start = end - timedelta(minutes=3)
+    visit = f"v{start:%Y%m%d-%H%M%S}-7"
+    with PeopleStore(cfg.people.folder) as s, TrackStore(cfg.movement.folder) as tracks:
+        s.add(SeenVisit(visit, start.timestamp(), end.timestamp(), Look(BEN), "m"))
+        s.move(visit, 1)
+        tracks.saw_view(1, start.timestamp(), end.timestamp())
+        tracks.add(1, [VisitPoints(visit, 7, start.timestamp(), [
+            (start.timestamp() + i * 0.2, 0.2 + i * 0.01, 0.8, True) for i in range(21)])])
+    EventLog(cfg.events.folder).emit("visit_end", end, visit=visit, start=start.isoformat(), end=end.isoformat(),
+                                     duration_s=180.0, alarm=True)
+    assert "Not recognised" in tool(site, capsys, "show", "Anna", "--date", f"{start:%Y-%m-%d}")[1]
+    out = tool(site, capsys, "show", "Anna", "--date", f"{end:%Y-%m-%d}")[1]
+    assert "Visits: 3, time in view 4m00s, visits with alarm 2, walked 9.0 m" in out
+    for day, expected in ((start, None), (end, ["3", "4m00s", "2", "9.0 m"])):
+        report.main(["--config", str(path), "--date", f"{day:%Y-%m-%d}"])
+        row = next((x for x in capsys.readouterr().out.splitlines() if x.startswith("| Anna")), None)
+        cells = [c.strip() for c in row.strip("|").split("|")] if row else None
+        assert (cells and [cells[i] for i in (1, 4, 6, 7)]) == expected
+
+
 def test_forget_with_clips(site, capsys):
     assert tool(site, capsys, "forget", "Anna", "--yes", "--clips")[0] == 0
     assert not (site[0].parent / "shot.jpg").exists()
@@ -652,3 +1007,35 @@ def test_run_on_video_recognises_a_second_visit(tmp_path, colours, monkeypatch):
     assert run(cfg, show=False, mute=True, stop=threading.Event(), no_record=True) == 0
     with PeopleStore(cfg.people.folder) as s:
         assert [len(s.visits_of(p.id)) for p in s.people()] == [2]
+
+
+def test_the_siren_stops_before_people_are_closed(tmp_path, monkeypatch):
+    """Closing can wait for a slow worker; the siren must not sound on meanwhile."""
+    from yardwatch import alarm, app, detector
+
+    closed = []
+
+    class Siren(alarm.LogAlarm):
+        def close(self):
+            closed.append("siren")
+
+    class Nobody:
+        def __init__(self, *args):
+            pass
+
+        def detect(self, image):
+            return sv.Detections.empty()
+
+    close = PeopleRecorder.close
+    monkeypatch.setattr(app, "build_alarm", lambda *args: Siren())
+    monkeypatch.setattr(detector, "PersonDetector", Nobody)
+    monkeypatch.setattr(PeopleRecorder, "close", lambda self: (closed.append("people"), close(self)))
+    video = tmp_path / "empty.mp4"
+    vw = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"mp4v"), 10, (W, H))
+    for _ in range(5):
+        vw.write(scene())
+    vw.release()
+    cfg = load_config(make_user_config(tmp_path / "config.yaml"))
+    cfg.source = str(video)
+    assert app.run(cfg, show=False, mute=True, stop=threading.Event(), no_record=True) == 0
+    assert closed == ["siren", "people"]

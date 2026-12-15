@@ -534,7 +534,12 @@ visits are compared with the groups as you corrected them.
 `forget` deletes the person's visits, vectors, pictures, thumbnails and walked
 paths, after asking. Alarm snapshots and video clips can show other people too, so
 those are listed and kept unless you add `--clips`. The event log keeps the times
-of the visits. If they come back, they get a new number.
+of the visits. If they come back, they get a new number. If something can't be
+deleted, the command says so and keeps the person, so that you can run it again. If
+another program is reading the database, traces stay in its `-wal` file: the command
+says that too, and yardwatch clears them within the hour or at its next start.
+
+`show` and the daily report both count a visit on the day it ended.
 
 ### What it goes by
 
@@ -543,14 +548,17 @@ of the visits. If they come back, they get a new number.
   "possibly" at most. In the dark or in black-and-white (infrared) pictures, it is
   also "possibly" at most.
 - **Height**, once the [floor is calibrated](#metres-calibrate-the-floor) and the
-  rectangle shows enough perspective. Two visits that differ by more than 20 cm
-  are never "same". It is only used against a match, because many people are
+  rectangle shows enough perspective. If it differs by more than 20 cm from the
+  height in any earlier visit of a person, the match is "possibly" at most, even
+  with the same face. It is only used against a match, because many people are
   equally tall.
 - **Face**, only if you set `people.faces: true`. The face must be at least 40
   pixels wide and turned to the camera, which at 1280x720 means that the person
   nearly fills the height of the picture. A clear face match counts on any day and
   in any clothes.
-- **Two people in view at the same time** are never matched to each other.
+- **Two people in view at the same time** are never matched to each other. If one was
+  always partly in front of the other, it may also have been one person detected
+  twice, so the match is "possibly" at most.
 - **Two people in one visit**, when the tracker jumps from one to the other: if the
   beginning and the end look too different, the visit is marked "may show two
   people" and given to nobody. `move` it yourself. Two people dressed alike are
@@ -572,8 +580,14 @@ compared with one earlier visit of 20 known people, by clothes and build alone:
 
 (The rows don't add up to 100% where "possibly" pointed to the wrong person.)
 
-So expect about 1 in 170 strangers to be taken for somebody known; with only 36
-people, the real figure could be anywhere from 0.2% to 1.2%. About half of the
+These figures were measured before the rules on height and on people who overlap
+became stricter. Those can only turn "same" into "possibly".
+
+So with **20 known people**, expect about 1 in 170 strangers to be taken for one of
+them; with only 36 people measured, the real figure could be anywhere from 0.2% to
+1.2%. **The more people yardwatch knows, the more often this happens**, because each
+is another chance to look alike. On a busy street, a shorter `people.retention_days`
+keeps the number down. About half of the
 returns are missed or only "possibly", and far more if the person is seen from a
 different side. **Counts per person are therefore a minimum**, and "not recognised"
 doesn't mean "wasn't here". Every wrong match also makes the next one likelier, so
@@ -600,6 +614,33 @@ Your camera differs: one place, its own angle, people walking rather than sittin
 rain, hoods, uniforms. Delivery drivers in the same uniform can well be taken for
 one person. Look through `yardwatch-people` now and then in the first weeks.
 
+### Thresholds
+
+Scores go from -1 to 1 (identical). The values are constants in the code, not settings.
+
+| Value | What for | Where it comes from |
+|---|---|---|
+| 0.65 | clothes and build: "same" from here | measured, 29 people of MEVID |
+| 0.50 | clothes and build: "possibly" from here | measured, the same 29 |
+| 0.30 | beginning and end of a visit less alike: may be two people | measured, the same 29 |
+| 0.50 | face: "same" from here | measured, 59 people, posed photos |
+| 0.36 | face: "possibly" from here | measured, the same 59; also OpenCV's own limit |
+| 0.15 | face: below this, somebody else | measured, the same 59 |
+| 0.05 | lead over the next best person | judgement; 0.1 made no difference on 18 people |
+| 12 hours | how long clothes count | judgement |
+| 20 cm | difference in height | judgement |
+| 30% | boxes that always share more than this may be one person twice | judgement |
+| 3 checks | in view together before that counts | judgement |
+| 3 to 8 | pictures per visit | judgement |
+| 100 pixels, 0.6 | smallest person, and least sure detection, for a picture | judgement |
+| 1.5 to 4.5 | height / width of the box | judgement |
+| 20% | most of a person that may be covered in a picture | judgement |
+| 30 and 10 (of 255) | least brightness and contrast of a picture | judgement |
+| 60 (of 255) | darker than this: "possibly" at most | judgement; caught 85% of darkened pictures |
+| 3 (of 255) | less colour than this: infrared, "possibly" at most | judgement |
+| 40 pixels, 0.85, 0.35 | smallest face, least sure face, how far it may be turned | judgement |
+| 10 cm | a height with a larger error is not used | judgement |
+
 ### Turning it off, and privacy
 
 Vectors made from people's looks, and from faces above all, are sensitive personal
@@ -609,10 +650,13 @@ data about people who haven't agreed to it.
   user only). The only network use is downloading the model files once.
 - Visits older than `people.retention_days` (30) are deleted with their pictures
   and vectors, and so are people without visits left, even ones you named.
-- Off: `people.enabled: false`. Delete everything: stop yardwatch and delete the
+- Off: `people.enabled: false`. What was saved before is still deleted when it gets
+  older than `people.retention_days`, as long as yardwatch runs now and then. Delete everything: stop yardwatch and delete the
   `people/` folder.
 - Faces are off by default. After turning them off again, run
-  `uv run yardwatch-people delete-faces`.
+  `uv run yardwatch-people delete-faces`. A running yardwatch then stops saving faces
+  at once; changed settings count from its next start.
+- The log has the numbers of people, never their names.
 - Walk tests are never compared or stored.
 - It never changes when the siren sounds, and there is no list of people to ignore.
 
@@ -637,7 +681,8 @@ They run on [onnxruntime](https://onnxruntime.ai) (MIT) and OpenCV (Apache-2.0).
 ### For developers
 
 `yardwatch.people.PeopleStore` is the Python API, described in its module
-docstring. The thresholds and the reasons for them are in `matching.py`.
+docstring. The thresholds are in `matching.py`, `recognise.py`, `features.py` and
+`height.py`.
 
 ## Keeping the Mac awake
 

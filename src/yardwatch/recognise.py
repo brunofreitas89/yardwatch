@@ -28,7 +28,7 @@ from .features import BodyEncoder, FaceEncoder, unit
 from .floor import EDGE_MARGIN, foot_point
 from .height import Height, measure
 from .matching import Look, split
-from .people import MIXED, UNCLEAR, PeopleStore, SeenVisit
+from .people import DB_NAME, MIXED, UNCLEAR, PeopleStore, SeenVisit
 from .tracks import TrackStore
 from .visits import Visit, VisitTracker
 
@@ -52,8 +52,8 @@ MIN_CONTRAST = 10.0
 DARK = 60.0  # mean brightness
 GREY = 3.0  # mean difference between the colour channels: an infrared picture
 
-TOGETHER_CHECKS = 3  # checks with two separate boxes before two visits are two people
-MAX_OVERLAP = 0.3  # boxes sharing more than this may be one person detected twice
+TOGETHER_CHECKS = 3  # checks with both in view before two visits can't simply be matched
+MAX_OVERLAP = 0.3  # boxes that always share more than this may be one person detected twice
 
 TRACK_WAIT = 3.0  # positions are saved every 2 s; needed for the height
 PRUNE_SECONDS = 3600.0
@@ -71,7 +71,8 @@ class _Open:
     next_picture: float = float("-inf")
     postures: list[tuple[float, float, float]] = field(default_factory=list)  # x and y of feet, y of head
     next_posture: float = float("-inf")
-    together: set[str] = field(default_factory=set)
+    together: set[str] = field(default_factory=set)  # visits of certainly somebody else
+    close: set[str] = field(default_factory=set)  # in view too, but maybe the same person detected twice
 
 
 @dataclass(frozen=True)
@@ -82,6 +83,7 @@ class _Finished:
     pictures: list[np.ndarray]
     postures: list[tuple[float, float, float]]
     together: set[str]
+    close: set[str]
 
 
 def poor_light(crop: np.ndarray) -> bool:
@@ -155,7 +157,7 @@ class _Worker:
 
     def _open_store(self) -> PeopleStore:
         if self._store is None:
-            self._store = PeopleStore(self.cfg.folder, create=True)
+            self._store = PeopleStore(self.cfg.folder, create=self.cfg.enabled)
         return self._store
 
     def _tidy(self) -> None:
@@ -188,6 +190,7 @@ class _Worker:
     def _handle(self, job: _Finished) -> None:
         store = self._open_store()
         store.add_together([(job.visit_id, other) for other in job.together], job.end)
+        store.add_together([(job.visit_id, other) for other in job.close - job.together], job.end, sure=False)
         encoders = self._load()
         if encoders is None:
             return
@@ -199,7 +202,9 @@ class _Worker:
         if link is None:
             log.info("visit %s was already compared", job.visit_id)
         else:
-            log.info("visit %s: %s, %s", job.visit_id, link.who(), link.why())
+            # Numbers only: a name in the log would outlast `yardwatch-people forget`.
+            log.info("visit %s: %s, %s%s", job.visit_id, f"person {link.person.id}" if link.person else "nobody",
+                     link.outcome, "".join(f", possibly person {m.person.id}" for m in link.maybe))
 
     def _height(self, job: _Finished) -> Height | None:
         if self.movement is None or not job.postures:
@@ -227,21 +232,24 @@ class _Worker:
 
 
 class PeopleRecorder:
-    """The main loop's side. With `enabled: false`, and in walk tests, it does nothing."""
+    """The main loop's side. Does nothing in walk tests. With `enabled: false`, only
+    the worker runs, to delete what was saved earlier once it is old enough."""
 
     def __init__(self, cfg: PeopleConfig, wall: Callable[[float], datetime] | WallClock, models: Path,
                  movement: Path | None = None, test: bool = False) -> None:
         """`movement`: folder of the movement database, for heights."""
         self.wall = wall
-        self._worker = _Worker(cfg, models, movement) if cfg.enabled and not test else None
+        self._on = cfg.enabled and not test
+        wanted = self._on or (not test and (Path(cfg.folder) / DB_NAME).exists())
+        self._worker = _Worker(cfg, models, movement) if wanted else None
         self._open: dict[str, _Open] = {}
-        self._pairs: dict[tuple[str, str], int] = {}
+        self._pairs: dict[tuple[str, str], tuple[int, int]] = {}  # checks in view together, and apart
         self._last_error = float("-inf")
         self._dropped = 0
 
     def update(self, ts: float, detections: sv.Detections, visits: VisitTracker, frame: np.ndarray) -> None:
         """Call after `visits.update()` for the same check, before drawing on the frame."""
-        if self._worker is None:
+        if not self._on:
             return
         try:
             self._update(ts, detections, visits, frame)
@@ -308,13 +316,17 @@ class PeopleRecorder:
     def _note_together(self, seen: list[tuple[int, _Open]], overlap: np.ndarray) -> None:
         for n, (i, a) in enumerate(seen):
             for j, b in seen[n + 1:]:
-                if b.visit.id in a.together or overlap[i, j] > MAX_OVERLAP:
+                if b.visit.id in a.together:
                     continue
                 pair = (a.visit.id, b.visit.id) if a.visit.id < b.visit.id else (b.visit.id, a.visit.id)
-                self._pairs[pair] = self._pairs.get(pair, 0) + 1
-                if self._pairs[pair] >= TOGETHER_CHECKS:
+                checks, apart = self._pairs.get(pair, (0, 0))
+                checks, apart = self._pairs[pair] = checks + 1, apart + (overlap[i, j] <= MAX_OVERLAP)
+                if apart >= TOGETHER_CHECKS:
                     a.together.add(b.visit.id)
                     b.together.add(a.visit.id)
+                elif checks >= TOGETHER_CHECKS:
+                    a.close.add(b.visit.id)
+                    b.close.add(a.visit.id)
 
     def _finish(self, visit_id: str) -> None:
         o = self._open.pop(visit_id)
@@ -322,7 +334,7 @@ class PeopleRecorder:
         if not o.visit.confirmed:
             return
         job = _Finished(visit_id, self.wall(o.visit.first_ts).timestamp(), self.wall(o.visit.last_ts).timestamp(),
-                        [p for _, p in o.pictures], o.postures, o.together)
+                        [p for _, p in o.pictures], o.postures, o.together, o.close)
         try:
             self._worker.queue.put_nowait(job)
         except queue.Full:

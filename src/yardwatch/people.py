@@ -23,7 +23,8 @@ was no clear picture ("unclear") or because it seems to show two ("mixed").
 - The program only ever assigns visits it hasn't assigned before, so what the
   owner corrects stays corrected. Later visits are compared with the corrected
   groups.
-- Two visits in view at the same time never go to one person automatically.
+- Two visits in view at the same time never go to one person automatically. If their
+  boxes always overlapped, it may have been one person detected twice: "possible" at most.
 - Person numbers are never used twice, not even after a person is forgotten.
 
 The schema is versioned like the one in tracks.py: append to MIGRATIONS, never
@@ -35,8 +36,8 @@ from __future__ import annotations
 import logging
 import sqlite3
 import time
-from collections.abc import Iterable
-from dataclasses import dataclass, field
+from collections.abc import Collection, Iterable
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -100,6 +101,12 @@ MIGRATIONS: list[list[str]] = [
             a INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
             b INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
             PRIMARY KEY (a, b)) WITHOUT ROWID""",
+    ],
+    [
+        # sure = 0: their boxes always overlapped, so it may be one person detected twice.
+        "ALTER TABLE together ADD COLUMN sure INTEGER NOT NULL DEFAULT 1",
+        # Tells a running yardwatch that the owner deleted the faces.
+        "CREATE TABLE faces_deleted (id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL)",
     ],
 ]
 
@@ -178,6 +185,8 @@ class SeenVisit:
 class PeopleStore:
     """The database of people. Use one instance per thread."""
 
+    traces_left = False  # the last deletion waits in the -wal file for another program; prune() finishes it
+
     def __init__(self, folder: Path, create: bool = False) -> None:
         self.folder = Path(folder)
         self.path = self.folder / DB_NAME
@@ -195,6 +204,7 @@ class PeopleStore:
             self._db.execute("PRAGMA foreign_keys = OFF")
             self._migrate()
             self._db.execute("PRAGMA foreign_keys = ON")
+            self._faces_deleted = self._last_faces_deleted()
         except BaseException:
             self._db.close()
             raise
@@ -281,10 +291,10 @@ class PeopleStore:
         ]
 
     def in_view_together(self, visits_a: Iterable[str], visits_b: Iterable[str]) -> tuple[str, str] | None:
-        """A pair of visits, one of each, that were in view at the same time."""
+        """A pair of visits, one of each, that were certainly in view at the same time."""
         others = set(visits_b)
         for a in visits_a:
-            for pair in self._db.execute("SELECT a, b FROM together WHERE a = ?1 OR b = ?1", (a,)):
+            for pair in self._db.execute("SELECT a, b FROM together WHERE sure AND (a = ?1 OR b = ?1)", (a,)):
                 other = pair[0] if pair[1] == a else pair[1]
                 if other in others:
                     return a, other
@@ -292,36 +302,43 @@ class PeopleStore:
 
     # -- what yardwatch adds -------------------------------------------------
 
-    def add_together(self, pairs: Iterable[tuple[str, str]], at: float) -> None:
+    def add_together(self, pairs: Iterable[tuple[str, str]], at: float, sure: bool = True) -> None:
+        """Pairs of visits in view at the same time. Not `sure`: it may be one person detected twice."""
         with _Write(self._db):
-            self._db.executemany("INSERT OR IGNORE INTO together VALUES (?, ?, ?)",
-                                 [(*sorted(pair), at) for pair in pairs])
+            self._db.executemany("INSERT INTO together (a, b, at, sure) VALUES (?, ?, ?, ?) "
+                                 "ON CONFLICT (a, b) DO UPDATE SET sure = max(sure, excluded.sure)",
+                                 [(*sorted(pair), at, int(sure)) for pair in pairs])
 
     def add(self, visit: SeenVisit) -> Link | None:
         """Match a finished visit and save it. None if it was saved before: whatever
         is known about it, maybe from the owner, stays."""
-        picture = self._save_picture(visit) if visit.outcome is None and visit.picture is not None else None
-        saved = False
+        picture = None
         try:
             # One transaction, so a person can't be merged or forgotten in between.
             with _Write(self._db):
                 if self._db.execute("SELECT 1 FROM visits WHERE visit_id = ?", (visit.visit_id,)).fetchone():
-                    return None
+                    return None  # its picture stays too
+                if visit.outcome is None and visit.picture is not None:
+                    picture = self._save_picture(visit)
                 self._insert(visit, picture)
-                saved = True
-        finally:
-            if picture and not saved:
+        except BaseException:
+            if picture:
                 (self.folder / picture).unlink(missing_ok=True)
+            raise
         return self.links([visit.visit_id])[visit.visit_id]
 
     def _insert(self, visit: SeenVisit, picture: str | None) -> None:
-        not_them = {row[0] for row in self._db.execute(
-            "SELECT v.person_id FROM together t JOIN visits v ON v.visit_id = iif(t.a = ?1, t.b, t.a) "
-            "WHERE (t.a = ?1 OR t.b = ?1) AND v.person_id IS NOT NULL", (visit.visit_id,))}
+        not_them, unsure = set(), set()
+        for other, sure in self._db.execute(
+            "SELECT v.person_id, t.sure FROM together t JOIN visits v ON v.visit_id = iif(t.a = ?1, t.b, t.a) "
+            "WHERE (t.a = ?1 OR t.b = ?1) AND v.person_id IS NOT NULL", (visit.visit_id,)):
+            (not_them if sure else unsure).add(other)
         known = self._known(visit.body_model, visit.face_model)
         look, person, basis, score = visit.look, None, "", None
+        if look.face is not None and self._last_faces_deleted() != self._faces_deleted:
+            look = replace(look, face=None)  # deleted while this yardwatch runs: no new ones until a restart
         if visit.outcome is None:
-            decision = decide(look, visit.start, visit.end, known, not_them)
+            decision = decide(look, visit.start, visit.end, known, not_them, unsure)
             maybe = decision.candidates if decision.outcome == POSSIBLE else ()
             outcome = decision.outcome
             if outcome == SAME:
@@ -332,7 +349,7 @@ class PeopleStore:
         else:
             outcome, best = visit.outcome, {}
             for part in visit.parts:
-                for c in decide(part, visit.start, visit.end, known, not_them).candidates:
+                for c in decide(part, visit.start, visit.end, known, not_them, unsure).candidates:
                     if c.person not in best or best[c.person].score < c.score:
                         best[c.person] = Candidate(c.person, POSSIBLE, c.basis, c.score, "for part of the visit")
             maybe = tuple(best.values())
@@ -363,7 +380,7 @@ class PeopleStore:
             for visit_id, person, start, end, poor, height, error in self._db.execute(
                 "SELECT visit_id, person_id, started_at, ended_at, poor_light, height_m, height_error FROM visits "
                 "WHERE person_id IS NOT NULL")
-            if (v := vectors.get(visit_id))
+            if (v := vectors.get(visit_id, {})) or height is not None
         ]
 
     def _save_picture(self, visit: SeenVisit) -> str:
@@ -380,15 +397,17 @@ class PeopleStore:
 
     def prune(self, retention_days: float, now: float | None = None) -> int:
         """Delete visits older than that with their vectors and pictures, and
-        people without any visit left, named or not."""
+        people without any visit left, named or not. Also clears what is left of
+        earlier deletions in the -wal file."""
         cutoff = (time.time() if now is None else now) - retention_days * 86400
         with _Write(self._db):
             gone = self._db.execute("DELETE FROM visits WHERE ended_at < ? RETURNING picture", (cutoff,)).fetchall()
             self._db.execute("DELETE FROM together WHERE at < ?", (cutoff,))
             self._drop_empty()
-        self._unlink(gone)
-        if gone:
-            self._checkpoint()
+        for (picture,) in gone:
+            self._unlink(picture)
+        if not self._checkpoint():
+            log.info("people.db is in use; the last traces of deleted data go at the next clean-up")
         return len(gone)
 
     # -- what the owner changes ----------------------------------------------
@@ -430,7 +449,9 @@ class PeopleStore:
     def move(self, visit_id: str, to: int | None, span: tuple[float, float] | None = None,
              force: bool = False) -> Person:
         """Give a visit to a person (None: somebody new). `span`: start and end,
-        for a visit that was never compared."""
+        for a visit that was never compared. Who the other visits of the person it
+        is taken from may be, is as open as before."""
+        new = to is None
         with _Write(self._db):
             row = self._db.execute("SELECT person_id FROM visits WHERE visit_id = ?", (visit_id,)).fetchone()
             if row is None and span is None:
@@ -446,30 +467,37 @@ class PeopleStore:
                                  "VALUES (?, ?, ?, ?, ?, 1)", (visit_id, to, *span, UNCLEAR))
             else:
                 self._db.execute("UPDATE visits SET person_id = ?, by_owner = 1 WHERE visit_id = ?", (to, visit_id))
-                self._db.execute("DELETE FROM possible WHERE visit_id = ?", (visit_id,))
                 if row[0] is not None and row[0] != to:
-                    self._set_different([(row[0], to)])
+                    self._leave(visit_id, row[0], to, new)
+                self._db.execute("DELETE FROM possible WHERE visit_id = ?", (visit_id,))
             self._tidy_possible()
             self._drop_empty()
             return Person(*self._db.execute("SELECT id, name FROM people WHERE id = ?", (to,)).fetchone())
 
-    def forget(self, person_id: int) -> list[str]:
-        """Delete a person with their vectors, pictures and links. Returns their visit IDs."""
+    def forget(self, person_id: int, handled: Collection[str] | None = None) -> bool:
+        """Delete a person with their vectors, pictures and links. `handled`: the visits
+        whose other data (paths, thumbnails) is gone already. If the person has got
+        another one since, nothing is deleted and this returns False. If a picture
+        can't be deleted it raises OSError and the person stays, to try again."""
         with _Write(self._db):
-            rows = self._db.execute("SELECT picture, visit_id FROM visits WHERE person_id = ?", (person_id,)).fetchall()
-            ids = [visit_id for _, visit_id in rows]
+            rows = self._db.execute("SELECT visit_id, picture FROM visits WHERE person_id = ?", (person_id,)).fetchall()
+            if handled is not None and any(visit_id not in handled for visit_id, _ in rows):
+                return False
+            for _, picture in rows:
+                self._unlink(picture)
             self._db.execute("DELETE FROM visits WHERE person_id = ?", (person_id,))
-            self._db.executemany("DELETE FROM together WHERE a = ?1 OR b = ?1", [(v,) for v in ids])
+            self._db.executemany("DELETE FROM together WHERE a = ?1 OR b = ?1", [(v,) for v, _ in rows])
             self._db.execute("DELETE FROM people WHERE id = ?", (person_id,))
-        self._unlink(rows)
-        self._checkpoint()
-        return ids
+        self.traces_left = not self._checkpoint()
+        return True
 
     def delete_faces(self) -> int:
-        """Delete all face vectors, for when faces are turned off again."""
+        """Delete all face vectors, for when faces are turned off again. Stores that are
+        open now, such as that of a running yardwatch, don't save new ones."""
         with _Write(self._db):
             count = self._db.execute("DELETE FROM vectors WHERE kind = 'face'").rowcount
-        self._checkpoint()
+            self._db.execute("INSERT INTO faces_deleted (at) VALUES (?)", (time.time(),))
+        self.traces_left = not self._checkpoint()
         return count
 
     # -- helpers -------------------------------------------------------------
@@ -480,6 +508,22 @@ class PeopleStore:
         if pair:
             raise ValueError(f"{pair[0]} and {pair[1]} were in view at the same time, so they are two people. "
                              "If the camera saw one person twice (a reflection), add --force")
+
+    def _leave(self, visit_id: str, person: int, to: int, new: bool) -> None:
+        """Before a visit of `person` goes to `to`: keeps "possibly" right for the others."""
+        rest = self._db.execute("SELECT visit_id FROM visits WHERE person_id = ? AND visit_id != ? "
+                                "ORDER BY started_at LIMIT 1", (person, visit_id)).fetchone()
+        if rest is None:  # nobody is left there, so whoever may be `person` may be `to`
+            self._db.execute("UPDATE OR IGNORE possible SET person_id = ? WHERE person_id = ?", (to, person))
+            return
+        self._db.execute("UPDATE OR IGNORE possible SET visit_id = ? WHERE visit_id = ?", (rest[0], visit_id))
+        if new:
+            # Somebody else than `person`, says the owner. Going to a known person doesn't
+            # say that: the others may have to go there too.
+            self._set_different([(person, to)])
+
+    def _last_faces_deleted(self) -> int:
+        return self._db.execute("SELECT ifnull(max(id), 0) FROM faces_deleted").fetchone()[0]
 
     def _set_different(self, pairs: list[tuple[int, int]]) -> None:
         self._db.executemany("INSERT OR IGNORE INTO different VALUES (?, ?)", [tuple(sorted(p)) for p in pairs])
@@ -495,15 +539,14 @@ class PeopleStore:
         self._db.execute("DELETE FROM people WHERE id NOT IN "
                          "(SELECT person_id FROM visits WHERE person_id IS NOT NULL)")
 
-    def _unlink(self, rows: list[tuple]) -> None:
-        for row in rows:
-            if row[0]:
-                (self.folder / row[0]).unlink(missing_ok=True)
+    def _unlink(self, picture: str | None) -> None:
+        if picture:
+            (self.folder / picture).unlink(missing_ok=True)
 
-    def _checkpoint(self) -> None:
-        """Deleted rows would otherwise stay readable in the -wal file for a while."""
-        if self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
-            log.info("people.db is in use; the last traces of deleted data go at the next clean-up")
+    def _checkpoint(self) -> bool:
+        """Deleted rows would otherwise stay readable in the -wal file for a while.
+        False if another program is reading."""
+        return not self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
 
 
 class _Write:

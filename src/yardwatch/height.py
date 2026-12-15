@@ -19,6 +19,7 @@ from .floor import FloorPlane
 
 CLICK_ERROR = 0.004  # assumed error of each calibration corner, fraction of the frame height
 MAX_ERROR_M = 0.10  # a less certain height is not used
+MAX_DIFFERENCE_M = 0.20  # between two visits of one person
 MIN_SAMPLES = 5
 TRIALS = 30
 
@@ -30,9 +31,10 @@ class Height:
 
 
 def differ(a: Height | None, b: Height | None) -> bool:
-    """Whether two heights are too far apart to be one person. Shoes, hats and a
-    stoop change it by some centimetres, so 20 cm is the least that counts."""
-    return a is not None and b is not None and abs(a.metres - b.metres) > max(0.2, 3 * float(np.hypot(a.error, b.error)))
+    """Whether two heights are too far apart to be sure that it is one person. Shoes, hats
+    and a stoop change it by some centimetres. The errors don't widen the limit: a doubtful
+    height must not make a match more certain."""
+    return a is not None and b is not None and abs(a.metres - b.metres) > MAX_DIFFERENCE_M
 
 
 def _camera(corners: np.ndarray, plane: FloorPlane) -> np.ndarray | None:

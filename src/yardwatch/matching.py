@@ -70,13 +70,16 @@ class Decision:
     candidates: tuple[Candidate, ...] = ()  # one for SAME, one or more for POSSIBLE, best first
 
 
-def decide(look: Look, start: float, end: float, known: list[Known], not_them: set[int] = frozenset()) -> Decision:
-    """`not_them`: people who it can't be, because they were in view at the same time."""
+def decide(look: Look, start: float, end: float, known: list[Known], not_them: set[int] = frozenset(),
+           unsure: set[int] = frozenset()) -> Decision:
+    """`not_them`: people who it can't be, because they were in view at the same time.
+    `unsure`: the same, but so close together that it may have been one person."""
     people: dict[int, list[Known]] = {}
     for k in known:
         if k.person not in not_them:
             people.setdefault(k.person, []).append(k)
-    found = [c for person, visits in people.items() if (c := _compare(look, start, end, person, visits))]
+    found = [c for person, visits in people.items()
+             if (c := _compare(look, start, end, person, visits, person in unsure))]
     found.sort(key=lambda c: (c.outcome == SAME, c.basis == "face", c.score), reverse=True)
     if not found:
         return Decision(NEW)
@@ -90,13 +93,17 @@ def decide(look: Look, start: float, end: float, known: list[Known], not_them: s
     return Decision(POSSIBLE, tuple(found[:3]))
 
 
-def _compare(look: Look, start: float, end: float, person: int, visits: list[Known]) -> Candidate | None:
+def _compare(look: Look, start: float, end: float, person: int, visits: list[Known],
+             unsure: bool) -> Candidate | None:
+    # These hold for the person, not only for the visit that looks most alike.
+    doubt = ("in view at the same time, too close together to tell" if unsure
+             else "different height" if any(differ(look.height, k.look.height) for k in visits) else "")
     other_face = False
     if look.face is not None:
         faces = [float(look.face @ k.look.face) for k in visits if k.look.face is not None]
         if faces:
             if max(faces) >= FACE_SAME:
-                return Candidate(person, SAME, "face", max(faces))
+                return Candidate(person, POSSIBLE if doubt else SAME, "face", max(faces), doubt)
             if max(faces) >= FACE_POSSIBLE:
                 return Candidate(person, POSSIBLE, "face", max(faces), "the face is not a clear match")
             if max(faces) < FACE_DIFFERENT:
@@ -114,14 +121,14 @@ def _compare(look: Look, start: float, end: float, person: int, visits: list[Kno
         note = ""
         if score < BODY_SAME:
             note = "not alike enough"
+        elif doubt:
+            note = doubt
         elif other_face:
             note = "the face looks different"
         elif max(start - k.end, k.start - end) > SAME_CLOTHES_HOURS * 3600:
             note = "too long ago to go by clothes"
         elif look.poor_light or k.look.poor_light:
             note = "too dark, or no colours"
-        elif differ(look.height, k.look.height):
-            note = "different height"
         found = Candidate(person, POSSIBLE if note else SAME, "appearance", score, note)
         if best is None or (found.outcome == SAME, found.score) > (best.outcome == SAME, best.score):
             best = found
