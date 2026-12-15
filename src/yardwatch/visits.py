@@ -96,6 +96,10 @@ class VisitTracker:
         ids = detections.tracker_id if mask is None else detections.tracker_id[mask]
         return [self._by_track[int(t)].id for t in ids if int(t) in self._by_track]
 
+    def visit_for(self, track_id: int) -> Visit | None:
+        """The open visit of a track, confirmed or not."""
+        return self._by_track.get(int(track_id))
+
     def label_for(self, track_id: int) -> str:
         v = self._by_track.get(int(track_id))
         return f"#{v.track_id}" if v else f"#{int(track_id)}"

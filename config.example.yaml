@@ -123,3 +123,12 @@ arming:
   #     - {from: "09:00", to: "17:00", days: [mon, tue, wed, thu, fri]}
   # A switch made by hand holds until the next scheduled change.
   schedule: []
+
+movement:
+  # Saves where people walk, for path pictures, heatmaps and distances:
+  # uv run yardwatch-map. Kept on this Mac only.
+  enabled: true
+  folder: movement
+  retention_days: 30      # older tracks are deleted
+  sample_seconds: 0.2     # time between saved positions of one person
+  trail_seconds: 10       # how much of each path the preview shows (0 = none)

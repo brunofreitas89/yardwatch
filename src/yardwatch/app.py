@@ -117,6 +117,7 @@ def run(
     from .annotate import FrameAnnotator, draw_arm_state, save_snapshot
     from .detector import PersonDetector
     from .events import EventLog, WallClock
+    from .movement import MovementRecorder
     from .recorder import ClipManager, prune_recordings
     from .visits import VisitTracker
 
@@ -153,6 +154,8 @@ def run(
         area_debounce_checks=cfg.tracking.area_debounce_checks,
         current_incident=lambda: clips.current_id,
     )
+    movement = MovementRecorder(cfg.movement, spec.describe(), wall, test=walk_test,
+                                visit_end_seconds=cfg.tracking.visit_end_seconds)
     machine = TriggerStateMachine(
         frames_to_trigger=cfg.trigger.frames_to_trigger,
         alarm_duration_seconds=cfg.alarm.duration_seconds,
@@ -247,6 +250,7 @@ def run(
                 follow_arming(ts)  # after the slow part, so a disarm isn't a check late
                 area_labels, in_zone = areas.locate(detections, wh)
                 visits.update(ts, detections, area_labels, in_zone, frame.image)
+                movement.update(ts, detections, visits, frame.image)
                 step = machine.update(arm.armed and bool(in_zone.any()))
                 if in_zone.any() and not arm.armed and ts - last_disarmed_log >= 10:
                     last_disarmed_log = ts
@@ -316,6 +320,7 @@ def run(
                         armed=arm.armed,
                     )
                 draw_arm_state(annotated, arm)
+                movement.draw(annotated)
                 cv2.imshow(WINDOW, annotated)
                 key = cv2.waitKey(1) & 0xFF
                 if key in (ord("a"), ord("A")):
@@ -346,6 +351,7 @@ def run(
         source.close()
         visits.close_all()
         clips.close(end_ts)
+        movement.close()
         events.emit("run_stop", wall(end_ts), triggers=triggers, visits=visits.visit_count,
                     clips=clips.clips_saved)
         if show:
