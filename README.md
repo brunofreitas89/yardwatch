@@ -138,7 +138,7 @@ The full check tests each part once, the way a real run uses it, and prints
 | Step | What it checks |
 |---|---|
 | Config and areas | `config.yaml` is valid and has an alarm area; lists settings from `config.example.yaml` you don't have yet |
-| Camera | opens, resolution, frame rate, picture not black |
+| Camera | opens, resolution, frame rate, picture not black or too dark to detect people reliably |
 | Microphone | records 3s (clap or talk) and checks it isn't silent. macOS records silence when access is off |
 | ffmpeg | installed, with the Mac's hardware encoder |
 | Person detection | the model finds the people in a sample photo; speed on MPS |
@@ -337,6 +337,85 @@ Example row:
 |---|---|---|---|---|---|---|
 | 14:02:06 | v20261214-140206-2 | 41s | street → yard → porch | street 3s, yard 30s, porch 8s | yes | recordings/2026-12-14/i20261214-140201.mp4 |
 
+## Night vision
+
+**What it can't do:** see in the dark. A webcam like the C920 has no infrared
+light or infrared sensor. Software can only brighten what the camera already
+caught. If the yard is black to the camera, people in it will be missed.
+
+**What fixes night-time is hardware:**
+
+- **A light on the yard.** A motion-sensor floodlight or a porch light left on
+  is the cheapest improvement.
+- **An infrared camera.** An outdoor IP camera with built-in infrared LEDs sees
+  in full darkness. See [Switching to an RTSP camera](#switching-to-an-rtsp-camera).
+  Put it outside: infrared light reflects off window glass.
+
+**What it does:** when the picture is dark, yardwatch softens the sensor noise
+and brightens the picture, a little for person detection and more for the
+preview. It's on by default and switches itself.
+
+```yaml
+night_vision:
+  mode: auto               # auto | on | off
+  enhance_detection: true  # false = only the preview is brightened
+  dark_below: 45           # average brightness, 0 (black) to 255 (white)
+  bright_above: 60
+  hold_seconds: 5
+```
+
+- **Switching:** on after the picture has been below `dark_below` for
+  `hold_seconds`, off after it has been above `bright_above` for as long. The
+  gap and the wait stop it flipping at dusk or when a car passes.
+- **Seeing which mode is active:** the preview's status bar shows
+  `NIGHT VISION (auto)`. The log has a line at each switch, and every `stats`
+  line ends with `night_vision=auto:on` or `auto:off`.
+- **Daylight:** frames go through untouched, so detection is exactly as before.
+- **Evidence:** clips, snapshots and thumbnails always show what the camera saw,
+  never the brightened picture.
+
+### How much it helps
+
+A little. Measured with `yolo26n` at the stock confidence (0.45) on real night
+footage, not darkened daylight, using images that weren't used to choose the settings:
+
+| Test | Off | On |
+|---|---|---|
+| Labelled people found, street cameras at night (1,319 images, 4,219 people, many small or far away) | 35.5% | 38.7% |
+| Detections that match no labelled person, same images | 82 | 93 |
+| Person-free parts of night images with a false person (2,500) | 4 | 4 |
+| Checks that saw someone in dark video of people walking, running or standing (300 clips) | 44% | 49% |
+| Same, walking clips only | 54% | 59% |
+
+How dark it is matters far more than the enhancement. In the dark video clips,
+with night vision on:
+
+| Average brightness | Clips | Average share of checks that saw the person |
+|---|---|---|
+| 20 to 45 | 68 | 91% |
+| 10 to 20 | 78 | 79% |
+| 5 to 10 | 94 | 39% |
+| under 5 | 58 | 15% |
+
+So `yardwatch-check` warns when the picture is below 20. Brightness is only a
+rough guide: a small, distant or half-hidden person can be missed in any light.
+
+**How far to trust this:** the footage is real, but it isn't from a C920 or
+your yard. The street cameras are better than a webcam, and the video is
+low-resolution with people fairly close. Do a
+[walk test](#walk-test-the-end-to-end-check) after dark to find out what your
+camera sees.
+
+Also tried, and not used:
+
+- **Local contrast (CLAHE) and stronger brightening** look good, but found fewer
+  people than the gentle version. CLAHE also added a few false people.
+- **Averaging several frames** to remove noise lost detections of moving people.
+
+Data: [LLVIP](https://bupt-ai-cz.github.io/LLVIP/) (Jia et al., ICCV 2021,
+non-commercial use) and [ARID](https://xuyu0010.github.io/arid) (Xu et al.,
+CC BY 4.0). Neither is included here.
+
 ## Keeping the Mac awake
 
 ```bash
@@ -401,6 +480,7 @@ Covered without a camera:
 - the startup area check and the editor, driven by scripted keys and clicks
 - config bootstrap from the example; the settings-you're-missing list
 - `yardwatch-check` steps (recording uses synthetic frames and a tone)
+- night vision: switching, daylight left untouched, recorder and snapshots get the original frames
 - the walk test end to end on a generated video, and its timeline
 
 ## Project layout
@@ -418,6 +498,7 @@ src/yardwatch/
   source.py                 camera / RTSP / file sources, reconnect, latest-frame reader
   detector.py               YOLO + ByteTrack → supervision Detections with track IDs
   trackers/bytetrack.yaml   tracker settings (longer lost-track buffer)
+  nightvision.py            dark-picture switch and brightening (detection, preview)
   zone.py                   named areas → sv.PolygonZone (BOTTOM_CENTER)
   visits.py                 track IDs → visits, paths, thumbnails, events
   events.py                 JSONL activity log

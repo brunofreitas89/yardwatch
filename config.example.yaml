@@ -109,3 +109,15 @@ recording:
 events:
   # Daily activity logs (JSON lines) used by: uv run yardwatch-report
   folder: events
+
+night_vision:
+  # Brightens dark pictures. It can't see in true darkness: for that you need a
+  # light or an infrared camera. Clips and snapshots always stay as the camera
+  # saw them.
+  mode: auto              # auto (on when it's dark) | on | off
+  # Also give the brightened picture to person detection, not just the preview.
+  enhance_detection: true
+  # Average brightness (0 black - 255 white) where auto switches on and off.
+  dark_below: 45
+  bright_above: 60
+  hold_seconds: 5         # must stay that way this long, so headlights don't flip it
