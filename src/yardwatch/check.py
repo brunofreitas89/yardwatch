@@ -380,7 +380,8 @@ def check_alarm(cfg: AppConfig, mode: str) -> Result:
 
 def check_readiness(cfg: AppConfig) -> Result:
     problems, notes = [], []
-    for folder in (cfg.recording.folder, cfg.events.folder, cfg.snapshots.folder, cfg.logging.folder):
+    for folder in (cfg.recording.folder, cfg.events.folder, cfg.snapshots.folder, cfg.logging.folder,
+                   cfg.movement.folder):
         try:
             folder.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(dir=folder):

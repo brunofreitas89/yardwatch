@@ -109,3 +109,12 @@ recording:
 events:
   # Daily activity logs (JSON lines) used by: uv run yardwatch-report
   folder: events
+
+movement:
+  # Saves where people walk, for path pictures, heatmaps and distances:
+  # uv run yardwatch-map. Kept on this Mac only.
+  enabled: true
+  folder: movement
+  retention_days: 30      # older tracks are deleted
+  sample_seconds: 0.2     # time between saved positions of one person
+  trail_seconds: 10       # how much of each path the preview shows (0 = none)

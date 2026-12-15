@@ -101,6 +101,18 @@ class EventsConfig(_Strict):
     folder: Path = Path("events")
 
 
+class MovementConfig(_Strict):
+    # Save where people walk (positions on the floor over time) and show trails.
+    enabled: bool = True
+    folder: Path = Path("movement")
+    # Tracks older than this are deleted.
+    retention_days: float = Field(30.0, gt=0)
+    # Seconds between saved positions of one person.
+    sample_seconds: float = Field(0.2, ge=0)
+    # How much of each person's path the preview shows (0 = no trails).
+    trail_seconds: float = Field(10.0, ge=0)
+
+
 class TriggerConfig(_Strict):
     frames_to_trigger: int = Field(5, ge=1)
     miss_tolerance: int = Field(0, ge=0)
@@ -152,6 +164,7 @@ class AppConfig(_Strict):
     tracking: TrackingConfig = TrackingConfig()
     recording: RecordingConfig = RecordingConfig()
     events: EventsConfig = EventsConfig()
+    movement: MovementConfig = MovementConfig()
 
     @field_validator("areas")
     @classmethod
@@ -175,6 +188,7 @@ class AppConfig(_Strict):
         data.logging.folder = anchor(data.logging.folder)
         data.recording.folder = anchor(data.recording.folder)
         data.events.folder = anchor(data.events.folder)
+        data.movement.folder = anchor(data.movement.folder)
         model_path = Path(data.model.path).expanduser()
         # A bare name like "yolo26n.pt" is left alone so ultralytics can resolve it.
         if not model_path.is_absolute() and model_path.parent != Path("."):

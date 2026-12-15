@@ -22,6 +22,8 @@ yardwatch = "yardwatch.app:main"
 yardwatch-zone = "yardwatch.zone_tool:main"
 yardwatch-report = "yardwatch.report:main"
 yardwatch-check = "yardwatch.check:main"
+yardwatch-calibrate = "yardwatch.calibrate:main"
+yardwatch-map = "yardwatch.movement_map:main"
 
 [build-system]
 requires = ["hatchling"]

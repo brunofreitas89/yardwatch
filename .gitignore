@@ -8,6 +8,7 @@ models/
 zone_reference.jpg
 recordings/
 events/
+movement/
 .DS_Store
 .idea/
 

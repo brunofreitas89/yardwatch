@@ -14,6 +14,8 @@ It also keeps a record of who came by:
 - **Visits:** each person gets an ID while they're in view, along with the path
   they took through the named areas you draw (e.g. street → yard → porch) and
   the time they spent in each.
+- **Movement:** the line each person walked, for path pictures, heatmaps and
+  (once you calibrate the floor) metres walked.
 - **A daily report** in Markdown, built from a JSON-lines activity log, ready to
   paste into an LLM for review.
 
@@ -234,7 +236,8 @@ IDLE, orange for ARMED_CANDIDATE, red for ALARMING, blue for COOLDOWN. Logged-on
 areas are cyan. People in an alarm area get red boxes, everyone else gets green
 boxes, and each box is labelled with the person's track ID (`#7`). The dot marks
 the feet point used for the check. `REC` in the status bar means a clip is being
-recorded.
+recorded. The coloured lines are the last 10 seconds of each person's path
+(`movement.trail_seconds`).
 
 ### Loudness
 
@@ -337,6 +340,115 @@ Example row:
 |---|---|---|---|---|---|---|
 | 14:02:06 | v20261214-140206-2 | 41s | street → yard → porch | street 3s, yard 30s, porch 8s | yes | recordings/2026-12-14/i20261214-140201.mp4 |
 
+The report gains a **Walked** column once the [floor is calibrated](#metres-calibrate-the-floor).
+
+## Movement: paths, heatmaps and metres
+
+While yardwatch runs, it saves where each visit's feet were, 5 times a second,
+in `movement/tracks.db` (SQLite). It stays on your Mac and is in `.gitignore`.
+
+```bash
+uv run yardwatch-map                                  # today
+uv run yardwatch-map --date 2026-12-14 --days 7       # a range ending on that day
+uv run yardwatch-map --export csv                     # also the raw tracks (or json)
+```
+
+This writes to `movement/maps/` (or `--out FOLDER`), and works while yardwatch
+is running:
+
+- `paths-<date>-view<N>.png`: a line per visit, from the dot to the ring
+- `heatmap-<date>-view<N>.png`: where people spent time, from blue to red. The
+  scale is logarithmic, so people walking by still show up next to somebody who
+  stood around for an hour
+- `tracks-<date>.csv` / `.json`: every position, as a fraction of the frame and
+  in metres where known
+
+A visit belongs to the day it started on. Walk tests are left out unless you add
+`--include-tests`. The picture behind the lines is saved at the start of a run,
+without people if possible; use your own with `--background photo.jpg`.
+
+### Metres: calibrate the floor
+
+Measure a rectangle on the ground, such as paving, a parking space or four
+markers you lay out. Then click its corners in the camera picture:
+
+```bash
+uv run yardwatch-calibrate --width 2.4 --length 5
+```
+
+Click around the rectangle in order: corner 1 to 2 is the width, 2 to 3 the
+length. A green grid appears on the ground. If it lies flat and its squares look
+right, press `s`. `u` undoes a corner, `x` swaps the two sides, `r` starts over,
+`q` quits.
+
+- **Use a big rectangle**, in the middle of where people walk. Positions further
+  away than twice its longer side are not measured.
+- To check it, do a walk test along a known distance, then run
+  `uv run yardwatch-map --include-tests`.
+- It also applies to tracks already recorded from the same camera position.
+
+**Distances are never guessed.** Without a calibration they are "unknown". Spots
+where a small error in the picture means more than a metre on the ground (far
+away, near the horizon) are left out, and the distance then reads "at least 12 m".
+
+### If the camera moves
+
+Old paths and measurements don't fit a moved camera, so everything is kept per
+**view**: one source in one position. At the start of each run, yardwatch
+compares the picture with the views it knows:
+
+- Same position: it carries on with that view and its calibration. This also
+  works if the camera was nudged back to an earlier position.
+- Moved: it logs a warning and starts a new view, uncalibrated until you run
+  `yardwatch-calibrate` again. `yardwatch-map` draws each view separately.
+- Can't tell (night against day, or pointing somewhere else entirely): it
+  assumes nothing changed, and logs a warning if that view is calibrated. If the
+  camera did move, run `uv run yardwatch-calibrate --new-view`.
+
+The check only happens at the start, so **restart yardwatch after moving the
+camera**. `uv run yardwatch-calibrate --list` shows the views.
+
+### Accuracy and limits
+
+- **Standing still counts as 0 m**, or close to it far from the camera. The box around a person wobbles, so
+  positions are averaged over about a second, and a move only counts from 40 cm
+  (more at a distance). In simulated tests, straight walks came out within 12%.
+  Sharp turns are cut short: pacing up and down reads 10–20% low.
+- **Feet cut off by the edge of the picture:** those positions are marked and
+  not used in paths, heatmaps or distances.
+- **Feet hidden behind something** (a car, a hedge, another person): yardwatch
+  can't tell. The bottom of the box is then too high, so the person seems to
+  stand further away than they do. Sudden jumps are not counted as walking, but
+  smaller ones are. Aim the camera so the ground is visible.
+- **Sloped or stepped ground** isn't the flat floor you calibrated, so metres
+  are off there. So are those of someone jumping or climbing.
+- If the tracker swaps two people, their paths swap too.
+
+### Privacy and deleting
+
+Tracks older than `movement.retention_days` (30) are deleted at the start of a
+run and every hour. Pictures and exports you made in `movement/maps/` are not.
+To delete everything, stop yardwatch and delete the `movement/` folder. To stop
+recording movement, set `movement.enabled: false`. This is a record of people's
+movements, so the rules about filming people where you live apply to it as well.
+
+### For developers
+
+`yardwatch.tracks.TrackStore` is the Python API for tracks and distances, keyed
+by the visit IDs used in events and reports. Its module docstring documents the
+API and how to add a database migration.
+
+```python
+from datetime import date
+from pathlib import Path
+from yardwatch.tracks import TrackStore
+
+with TrackStore(Path("movement")) as store:
+    for track in store.tracks(date(2026, 12, 15)):
+        print(track.visit_id, track.start, track.distance().describe())
+    print(store.total_distance(["v20261215-140201-3", "v20261215-181010-9"]).metres)
+```
+
 ## Keeping the Mac awake
 
 ```bash
@@ -402,6 +514,9 @@ Covered without a camera:
 - config bootstrap from the example; the settings-you're-missing list
 - `yardwatch-check` steps (recording uses synthetic frames and a tone)
 - the walk test end to end on a generated video, and its timeline
+- movement: distances for still and walking people of known length, the
+  database, its migrations and retention, a killed process, a moved camera, the
+  calibration window, maps and exports
 
 ## Project layout
 
@@ -421,6 +536,11 @@ src/yardwatch/
   zone.py                   named areas → sv.PolygonZone (BOTTOM_CENTER)
   visits.py                 track IDs → visits, paths, thumbnails, events
   events.py                 JSONL activity log
+  movement.py               records positions, live trails, recognises camera views
+  tracks.py                 movement database and its Python API
+  floor.py                  feet position, floor calibration maths, distance walked
+  calibrate.py              floor calibration window (yardwatch-calibrate)
+  movement_map.py           path pictures, heatmaps, exports (yardwatch-map)
   recorder.py               ffmpeg rolling-segment recorder, clips, retention
   state.py                  IDLE/ARMED_CANDIDATE/ALARMING/COOLDOWN state machine
   alarm.py                  Alarm interface, AfplayAlarm, CompositeAlarm, LogAlarm

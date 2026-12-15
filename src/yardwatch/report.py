@@ -19,6 +19,8 @@ from pathlib import Path
 
 from .config import load_config
 from .events import read_events
+from .floor import Distance, total
+from .tracks import TrackStore
 
 LEGEND = """\
 ### How to read this
@@ -28,6 +30,8 @@ LEGEND = """\
 - **Path**: the named areas the person's feet were in, in order (areas are drawn by the owner;
   ones marked ALARM sound the siren). "-" means they stayed outside all named areas.
 - **Alarm**: yes if the person was in an alarm area while the siren was sounding.
+- **Walked**: metres walked on the floor, shown once the floor is calibrated. "at least" means part
+  of the walk was out of measuring range; "unknown" means it couldn't be measured.
 - **Clip**: video (with audio when available) covering the visit, including a few seconds before
   and after. One clip can contain several visits.
 - **Monitoring**: periods when the system was running. Nothing is recorded outside them.
@@ -64,7 +68,20 @@ def _rel(path: str | None, base: Path) -> str:
         return str(p)
 
 
-def render_day(events: list[dict], day: date, base: Path) -> str:
+def walked_distances(folder: Path, visit_ids: list[str]) -> dict[str, Distance]:
+    """Distance per visit from the movement database. The report never fails over it."""
+    try:
+        with TrackStore(folder) as store:
+            return {v: store.distance(v) for v in visit_ids}
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        print(f"Distances left out: {e}", file=sys.stderr)
+        return {}
+
+
+def render_day(events: list[dict], day: date, base: Path, walked: dict[str, Distance] | None = None) -> str:
+    """`walked`: distance per visit ID. The column is left out if none is known."""
     clips_by_incident: dict[str, list[dict]] = {}
     for e in events:
         if e["type"] == "clip_saved":
@@ -92,6 +109,10 @@ def render_day(events: list[dict], day: date, base: Path) -> str:
         + (f", total siren time {_dur(sum(e.get('duration_s', 0) for e in alarm_ends))}" if alarm_ends else ""),
         f"- Clips saved: **{len(clips)}** ({_dur(sum(c.get('duration_s', 0) for c in clips))} of video)",
     ]
+    distances = {v["visit"]: (walked or {}).get(v["visit"], Distance(None)) for v in visits}
+    show_walked = any(d.metres is not None for d in distances.values())
+    if show_walked:
+        lines.append(f"- Walked: {total(list(distances.values())).describe()} in total")
     if busiest:
         lines.append(f"- Busiest hour: {busiest[0]:02d}:00–{busiest[0] + 1:02d}:00 ({busiest[1]} visits)")
     periods = []
@@ -120,8 +141,9 @@ def render_day(events: list[dict], day: date, base: Path) -> str:
     if visits:
         lines += [
             "### Visits", "",
-            "| Start | Visit | Duration | Path | Time in areas | Alarm | Clip | Thumbnail |",
-            "|---|---|---|---|---|---|---|---|",
+            "| Start | Visit | Duration | Path | Time in areas | Alarm | Clip | Thumbnail |"
+            + (" Walked |" if show_walked else ""),
+            "|---|---|---|---|---|---|---|---|" + ("---|" if show_walked else ""),
         ]
         for v in sorted(visits, key=lambda v: v["start"]):
             areas = ", ".join(f"{k} {_dur(s)}" for k, s in (v.get("area_seconds") or {}).items() if s >= 0.5)
@@ -133,6 +155,7 @@ def render_day(events: list[dict], day: date, base: Path) -> str:
                 f"{' → '.join(v.get('path') or []) or '-'} | {areas or '-'} | "
                 f"{'yes' if v.get('alarm') else 'no'} | {'<br>'.join(clip_paths) or '-'} | "
                 f"{_rel(v.get('thumbnail'), base)} |"
+                + (f" {distances[v['visit']].describe()} |" if show_walked else "")
             )
         lines.append("")
     return "\n".join(lines)
@@ -164,7 +187,8 @@ def main(argv: list[str] | None = None) -> int:
     for d in days:
         # Walk tests and checks are marked "test": true and left out.
         day_events = [e for e in read_events(cfg.events.folder, f"{d:%Y-%m-%d}") if not e.get("test")]
-        parts.append(render_day(day_events, d, base))
+        visit_ids = [e["visit"] for e in day_events if e["type"] == "visit_end"]
+        parts.append(render_day(day_events, d, base, walked_distances(cfg.movement.folder, visit_ids)))
     text = "\n".join(parts).rstrip() + "\n"
     if args.out:
         args.out.write_text(text)

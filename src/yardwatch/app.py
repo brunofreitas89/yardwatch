@@ -101,6 +101,7 @@ def run(
     from .annotate import FrameAnnotator, save_snapshot
     from .detector import PersonDetector
     from .events import EventLog, WallClock
+    from .movement import MovementRecorder
     from .recorder import ClipManager, prune_recordings
     from .visits import VisitTracker
 
@@ -135,6 +136,8 @@ def run(
         area_debounce_checks=cfg.tracking.area_debounce_checks,
         current_incident=lambda: clips.current_id,
     )
+    movement = MovementRecorder(cfg.movement, spec.describe(), wall, test=walk_test,
+                                visit_end_seconds=cfg.tracking.visit_end_seconds)
     machine = TriggerStateMachine(
         frames_to_trigger=cfg.trigger.frames_to_trigger,
         alarm_duration_seconds=cfg.alarm.duration_seconds,
@@ -189,6 +192,7 @@ def run(
                 meter.inferences += 1
                 area_labels, in_zone = areas.locate(detections, wh)
                 visits.update(ts, detections, area_labels, in_zone, frame.image)
+                movement.update(ts, detections, visits, frame.image)
                 step = machine.update(bool(in_zone.any()))
             else:
                 visits.expire(ts)
@@ -252,6 +256,7 @@ def run(
                         f"in alarm area: {int(in_zone.sum())}  hits: {machine.hits}  "
                         f"visits: {len(visits.active())}" + ("  REC" if clips.current_id else ""),
                     )
+                movement.draw(annotated)
                 cv2.imshow(WINDOW, annotated)
                 if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
                     log.info("quit from preview window")
@@ -275,6 +280,7 @@ def run(
         source.close()
         visits.close_all()
         clips.close(end_ts)
+        movement.close()
         events.emit("run_stop", wall(end_ts), triggers=triggers, visits=visits.visit_count,
                     clips=clips.clips_saved)
         if show:
