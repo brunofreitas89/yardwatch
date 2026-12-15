@@ -122,6 +122,9 @@ you change resolution.
 outline the patch of lawn or path that counts as "inside" (stop at the property
 line, not the sidewalk).
 
+An outline that comes within 2% of the bottom of the picture is treated as reaching
+it, so someone close to the camera whose feet are cut off still counts as inside.
+
 To draw it on a recorded video instead: `uv run yardwatch-zone --source clip.mp4`.
 
 ## 2. Check everything works

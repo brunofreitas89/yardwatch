@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import supervision as sv
+
+
+# Corners at least this far down the picture count as being on its bottom edge.
+BOTTOM_EDGE = 0.98
 
 
 def to_pixels(points_norm, frame_wh: tuple[int, int]) -> np.ndarray:
@@ -30,7 +36,10 @@ class PerimeterZone:
             raise ValueError(
                 "Zone has fewer than 3 points. Run `uv run yardwatch-zone` to draw it."
             )
-        self.points_norm = [tuple(p) for p in points_norm]
+        # A click can't quite reach the edge of the picture, which would leave a thin
+        # unwatched strip below an area drawn "to the bottom", right where the feet
+        # of someone close to the camera end up.
+        self.points_norm = [(x, 1.0 if y >= BOTTOM_EDGE else y) for x, y in points_norm]
         self._zones: dict[tuple[int, int], sv.PolygonZone] = {}
 
     def polygon(self, frame_wh: tuple[int, int]) -> np.ndarray:
@@ -50,7 +59,14 @@ class PerimeterZone:
         """Boolean mask, one entry per detection: True if its feet are inside."""
         if len(detections) == 0:
             return np.zeros(0, dtype=bool)
-        return np.asarray(self._zone(frame_wh).trigger(detections), dtype=bool)
+        # Someone close to the camera is cut off by the frame, so their box ends on
+        # its very edge (y = height), one pixel past the last row an area can cover.
+        # Without this they'd count as outside an area drawn right up to the edge.
+        w, h = frame_wh
+        inside_frame = replace(
+            detections, xyxy=np.clip(detections.xyxy, 0, [w - 1, h - 1, w - 1, h - 1])
+        )
+        return np.asarray(self._zone(frame_wh).trigger(inside_frame), dtype=bool)
 
 
 class AreaSet:
