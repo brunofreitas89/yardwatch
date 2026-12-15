@@ -28,7 +28,7 @@ import numpy as np
 from .area_editor import ADJUST, CUT, DRAW, KEEP, PICK, AreaEditor, draw_surfaces
 from .area_editor import HELP as HELP_BY_MODE
 from .config import delete_area, load_config, save_area
-from .floor import MODEL_MB, MODEL_NAME, DownloadError, FloorScan, find_floor
+from .floor_finder import MODEL_MB, MODEL_NAME, DownloadError, FloorScan, find_floor
 from .source import grab_single_frame, parse_source
 from .zone import to_normalized, to_pixels
 

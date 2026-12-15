@@ -20,7 +20,7 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-from .floor import FloorScan
+from .floor_finder import FloorScan
 from .polygon import Outline, Point, combine, corner_at, edge_at, outline_from_masks
 
 DRAW, PICK, ADJUST, CUT, KEEP = "draw", "pick", "adjust", "cut", "keep"

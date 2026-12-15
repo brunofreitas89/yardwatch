@@ -462,7 +462,7 @@ src/yardwatch/
   app.py                    main loop, CLI (yardwatch)
   zone_tool.py              area editor window (yardwatch-zone)
   area_editor.py            what the editor's clicks and keys do, without the window
-  floor.py                  finds ground surfaces in a frame (used by the editor only)
+  floor_finder.py           finds ground surfaces in a frame (used by the editor only)
   polygon.py                masks → small outlines, cutting, corner edits
   startup.py                live keep-or-redraw area check before watching
   report.py                 Markdown activity report (yardwatch-report)

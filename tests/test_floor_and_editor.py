@@ -9,10 +9,10 @@ import cv2
 import numpy as np
 import pytest
 
-from yardwatch import floor, zone_tool
+from yardwatch import floor_finder, zone_tool
 from yardwatch.area_editor import ADJUST, CUT, DRAW, KEEP, PICK, AreaEditor
 from yardwatch.config import load_config
-from yardwatch.floor import FloorScan, Surface, surfaces_from_classes
+from yardwatch.floor_finder import FloorScan, Surface, surfaces_from_classes
 from yardwatch.polygon import (MAX_POINTS, _crosses_itself, combine, corner_at, edge_at, fill_under_objects, outline_from_masks,
                                overlap, polygon_mask, simplify)
 
@@ -218,29 +218,29 @@ def test_ground_names_exist_in_the_models_dataset():
     import yaml
     data = Path(ultralytics.__file__).parent / "cfg" / "datasets" / "ade20k.yaml"
     known = set(yaml.safe_load(data.read_text(encoding="utf-8"))["names"].values())
-    assert set(floor.GROUND) | floor.OBJECTS <= known
+    assert set(floor_finder.GROUND) | floor_finder.OBJECTS <= known
 
 
 def test_bad_download_leaves_no_file(tmp_path, monkeypatch):
     fake = tmp_path / "server.bin"
     fake.write_bytes(b"not the model")
-    monkeypatch.setattr(floor, "MODEL_URL", fake.as_uri())
+    monkeypatch.setattr(floor_finder, "MODEL_URL", fake.as_uri())
     with pytest.raises(RuntimeError, match="hash"):
-        floor.ensure_weights(tmp_path / "models")
-    assert not (tmp_path / "models" / floor.MODEL_NAME).exists()
+        floor_finder.ensure_weights(tmp_path / "models")
+    assert not (tmp_path / "models" / floor_finder.MODEL_NAME).exists()
 
 
 def test_damaged_model_file_is_replaced(tmp_path, monkeypatch):
     good = tmp_path / "server.bin"
     good.write_bytes(b"the model")
-    monkeypatch.setattr(floor, "MODEL_URL", good.as_uri())
-    monkeypatch.setattr(floor, "MODEL_SHA256", hashlib.sha256(b"the model").hexdigest())
+    monkeypatch.setattr(floor_finder, "MODEL_URL", good.as_uri())
+    monkeypatch.setattr(floor_finder, "MODEL_SHA256", hashlib.sha256(b"the model").hexdigest())
     (tmp_path / "models").mkdir()
-    path = tmp_path / "models" / floor.MODEL_NAME
+    path = tmp_path / "models" / floor_finder.MODEL_NAME
     path.write_bytes(b"half of th")
-    assert floor.ensure_weights(tmp_path / "models").read_bytes() == b"the model"
+    assert floor_finder.ensure_weights(tmp_path / "models").read_bytes() == b"the model"
     good.unlink()                       # a good file is used as it is, without the network
-    assert floor.ensure_weights(tmp_path / "models") == path
+    assert floor_finder.ensure_weights(tmp_path / "models") == path
 
 
 @pytest.fixture
@@ -260,12 +260,12 @@ def fake_yolo(monkeypatch):
             return [SimpleNamespace(semantic_mask=SimpleNamespace(data=cm), names=NAMES)]
 
     monkeypatch.setattr(ultralytics, "YOLO", Fake)
-    monkeypatch.setattr(floor, "ensure_weights", lambda folder: folder / "m.pt")
+    monkeypatch.setattr(floor_finder, "ensure_weights", lambda folder: folder / "m.pt")
     return calls
 
 
 def test_find_floor_returns_what_the_model_saw(fake_yolo, tmp_path):
-    result = floor.find_floor(np.zeros((*SHAPE, 3), np.uint8), tmp_path, "cpu")
+    result = floor_finder.find_floor(np.zeros((*SHAPE, 3), np.uint8), tmp_path, "cpu")
     assert [s.label for s in result.surfaces] == ["lawn"]
     assert result.surfaces[0].mask[300, 300] and not result.surfaces[0].mask[100, 300]
     assert fake_yolo == [str(tmp_path / "m.pt"), ((*SHAPE, 3), "cpu")]
@@ -273,7 +273,7 @@ def test_find_floor_returns_what_the_model_saw(fake_yolo, tmp_path):
 
 def test_find_floor_cancelled_during_download_never_loads_the_model(fake_yolo, tmp_path):
     with pytest.raises(InterruptedError):
-        floor.find_floor(np.zeros((*SHAPE, 3), np.uint8), tmp_path, "cpu", lambda: True)
+        floor_finder.find_floor(np.zeros((*SHAPE, 3), np.uint8), tmp_path, "cpu", lambda: True)
     assert fake_yolo == []
 
 
