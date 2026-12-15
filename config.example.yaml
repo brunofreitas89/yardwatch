@@ -109,3 +109,17 @@ recording:
 events:
   # Daily activity logs (JSON lines) used by: uv run yardwatch-report
   folder: events
+
+arming:
+  # Disarmed: the siren never sounds, but people are still detected, recorded and
+  # logged. Switch with `a` in the preview or `uv run yardwatch-alarm disarm`.
+  # A choice made that way is remembered here.
+  state_file: state/arming.json
+  # When to be armed, in local time; disarmed the rest of the day. A range may
+  # cross midnight. days (optional) are the days a range starts on.
+  # Empty = always armed. Example:
+  #   schedule:
+  #     - {from: "23:00", to: "06:00"}
+  #     - {from: "09:00", to: "17:00", days: [mon, tue, wed, thu, fri]}
+  # A switch made by hand holds until the next scheduled change.
+  schedule: []

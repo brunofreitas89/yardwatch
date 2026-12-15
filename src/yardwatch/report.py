@@ -28,6 +28,10 @@ LEGEND = """\
 - **Path**: the named areas the person's feet were in, in order (areas are drawn by the owner;
   ones marked ALARM sound the siren). "-" means they stayed outside all named areas.
 - **Alarm**: yes if the person was in an alarm area while the siren was sounding.
+  "no (disarmed)" means they were in an alarm area while the owner had the siren switched off:
+  that is expected, not a missed alarm.
+- **Armed / Disarmed**: when the siren was on or off, and why ("default" = nobody changed it,
+  "schedule" = the owner's timetable, "manual" = switched by hand). Everything else keeps working while disarmed.
 - **Clip**: video (with audio when available) covering the visit, including a few seconds before
   and after. One clip can contain several visits.
 - **Monitoring**: periods when the system was running. Nothing is recorded outside them.
@@ -54,6 +58,12 @@ def _dur(seconds: float | None) -> str:
     return f"{s // 60}m{s % 60:02d}s" if s >= 60 else f"{s}s"
 
 
+def _alarm_cell(visit: dict) -> str:
+    if visit.get("alarm"):
+        return "yes"
+    return "no (disarmed)" if visit.get("alarm_area_while_disarmed") else "no"
+
+
 def _rel(path: str | None, base: Path) -> str:
     if not path:
         return "-"
@@ -62,6 +72,37 @@ def _rel(path: str | None, base: Path) -> str:
         return str(p.relative_to(base))
     except ValueError:
         return str(p)
+
+
+def arming_periods(events: list[dict]) -> list[tuple[bool, str, str]]:
+    """(armed, "start–end", why) for each stretch of a day, in order. If only the
+    cause changes, the stretch goes on: "manual, preview; schedule from 23:00:00"."""
+    periods = []
+    current = None  # (armed, start, why)
+    last_why = ""
+
+    def close(end: str | None) -> None:
+        if current:
+            periods.append((current[0], f"{_t(current[1])}–{_t(end) if end else 'end of log'}", current[2]))
+
+    for e in events:
+        if e["type"] in ("run_start", "arm_state"):
+            # Logs from before arming existed have no "armed": it was always armed.
+            armed = e.get("armed", True)
+            why = ", ".join(x for x in (e.get("cause"), e.get("by")) if x) or "default"
+            if e["type"] == "arm_state" and current and current[0] is armed:
+                if why != last_why:
+                    current = (armed, current[1], f"{current[2]}; {why} from {_t(e['ts'])}")
+            else:
+                # A new run without a stop before it: the last one crashed or was killed.
+                close(e["ts"] if e["type"] == "arm_state" else None)
+                current = (armed, e["ts"], why)
+            last_why = why
+        elif e["type"] == "run_stop":
+            close(e["ts"])
+            current = None
+    close(None)
+    return periods
 
 
 def render_day(events: list[dict], day: date, base: Path) -> str:
@@ -103,6 +144,20 @@ def render_day(events: list[dict], day: date, base: Path) -> str:
         periods.append(f"{_t(r['ts'])}–{_t(stop['ts']) if stop else 'end of log'}")
     if periods:
         lines.append(f"- Monitoring: {', '.join(periods)}")
+    arming = arming_periods(events)
+    for armed, label in ((True, "Armed"), (False, "Disarmed (no siren)")):
+        spans = [f"{span} ({why})" for a, span, why in arming if a is armed]
+        if spans:
+            lines.append(f"- {label}: {', '.join(spans)}")
+    disarmed = [v for v in visits if v.get("alarm_area_while_disarmed")]
+    unalarmed = [v["visit"] for v in disarmed if not v.get("alarm")]
+    both = [v["visit"] for v in disarmed if v.get("alarm")]
+    if unalarmed:
+        lines.append(f"- In an alarm area while disarmed: **{len(unalarmed)}** visits, so no siren was "
+                     f"due at that time ({', '.join(unalarmed)})")
+    if both:
+        lines.append(f"- In an alarm area both while armed and while disarmed: **{len(both)}** visits; the siren "
+                     f"sounded for them, but only while armed ({', '.join(both)})")
     lines.append("")
 
     # Alarms
@@ -131,7 +186,7 @@ def render_day(events: list[dict], day: date, base: Path) -> str:
             lines.append(
                 f"| {_t(v['start'])} | {v['visit']} | {_dur(v.get('duration_s'))} | "
                 f"{' → '.join(v.get('path') or []) or '-'} | {areas or '-'} | "
-                f"{'yes' if v.get('alarm') else 'no'} | {'<br>'.join(clip_paths) or '-'} | "
+                f"{_alarm_cell(v)} | {'<br>'.join(clip_paths) or '-'} | "
                 f"{_rel(v.get('thumbnail'), base)} |"
             )
         lines.append("")

@@ -125,6 +125,36 @@ class AlarmConfig(_Strict):
         return self
 
 
+DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
+class ScheduleRange(_Strict):
+    """Armed from `from` to `to`, local time. Past midnight if `to` is earlier."""
+
+    from_: str = Field(alias="from", pattern=r"^([01]?\d|2[0-3]):[0-5]\d$")
+    to: str = Field(pattern=r"^(([01]?\d|2[0-3]):[0-5]\d|24:00)$")
+    # Days the range starts on. Left out = every day.
+    days: list[Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]] = Field(list(DAYS), min_length=1)
+
+    @field_validator("days", mode="before")
+    @classmethod
+    def _lowercase(cls, v):
+        return [d.lower() if isinstance(d, str) else d for d in v] if isinstance(v, list) else v
+
+    @model_validator(mode="after")
+    def _not_empty(self) -> "ScheduleRange":
+        if self.from_.zfill(5) == self.to.zfill(5):
+            raise ValueError('a range can\'t start and end at the same time; for a whole day use "00:00" to "24:00"')
+        return self
+
+
+class ArmingConfig(_Strict):
+    # Armed inside these ranges, disarmed outside them. Empty = always armed.
+    schedule: list[ScheduleRange] = Field(default_factory=list)
+    # Remembers an arm/disarm made by hand (see arming.py).
+    state_file: Path = Path("state/arming.json")
+
+
 class SnapshotConfig(_Strict):
     folder: Path = Path("snapshots")
     jpeg_quality: int = Field(90, ge=1, le=100)
@@ -152,6 +182,7 @@ class AppConfig(_Strict):
     tracking: TrackingConfig = TrackingConfig()
     recording: RecordingConfig = RecordingConfig()
     events: EventsConfig = EventsConfig()
+    arming: ArmingConfig = ArmingConfig()
 
     @field_validator("areas")
     @classmethod
@@ -175,6 +206,7 @@ class AppConfig(_Strict):
         data.logging.folder = anchor(data.logging.folder)
         data.recording.folder = anchor(data.recording.folder)
         data.events.folder = anchor(data.events.folder)
+        data.arming.state_file = anchor(data.arming.state_file)
         model_path = Path(data.model.path).expanduser()
         # A bare name like "yolo26n.pt" is left alone so ultralytics can resolve it.
         if not model_path.is_absolute() and model_path.parent != Path("."):

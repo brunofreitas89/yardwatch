@@ -118,6 +118,16 @@ class TriggerStateMachine:
         self._advance_timers(self._clock())
         return StepResult(previous=previous, state=self.state, triggered=False)
 
+    def reset(self) -> StepResult:
+        """Back to IDLE from any state, ending a running alarm now (disarmed).
+        Whoever is in the zone next has to pass the normal debounce."""
+        previous = self.state
+        now = self._clock()
+        if self.state is State.ALARMING:
+            self._alarm_until = min(self._alarm_until, now)
+        self._reset_to_idle(now)
+        return StepResult(previous=previous, state=self.state, triggered=False)
+
     # -- internals ---------------------------------------------------------
 
     def _maybe_trigger(self, now: float) -> bool:

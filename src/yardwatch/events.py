@@ -10,6 +10,7 @@ LLM or grep. Event types:
     visit_start  area_enter  area_exit  visit_end
     alarm_start  alarm_end
     clip_saved
+    arm_state    (armed or disarmed, and why)
 """
 
 from __future__ import annotations

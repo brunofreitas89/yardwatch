@@ -7,6 +7,7 @@ PASS / WARN / FAIL for each:
     2 camera                6 recording (5s test clip with sound)
     3 microphone            7 alarm sound
     4 ffmpeg                8 disk, folders, Mac sleep
+    9 armed or disarmed
 
 --permissions runs only the camera and microphone steps. Their first use makes
 macOS ask for Camera and Microphone access for your terminal app, so you can
@@ -413,6 +414,28 @@ def check_readiness(cfg: AppConfig) -> Result:
     return Result(PASS, detail)
 
 
+def check_armed(cfg: AppConfig) -> Result:
+    from .arming import MANUAL, UNREADABLE, Arming
+    from .schedule import Schedule
+
+    state = Arming(cfg.arming.state_file, Schedule(cfg.arming.schedule)).at(datetime.now())
+    if state.cause == UNREADABLE:
+        return Result(WARN, f"{state.describe()}: {cfg.arming.state_file}",
+                      "Run `uv run yardwatch-alarm arm` (or disarm) to replace it")
+    detail = state.describe()
+    if state.until:
+        detail += (f"; next change {datetime.fromtimestamp(state.until):%a %d %b %H:%M}, "
+                   f"{'disarmed' if state.armed else 'armed'} by the schedule")
+    elif cfg.arming.schedule:
+        detail += "; the schedule has no upcoming change"
+    else:
+        detail += "; no schedule"
+    if state.cause == MANUAL and not state.armed:
+        return Result(WARN, detail + ". The siren won't sound",
+                      "Switch it on with `uv run yardwatch-alarm arm`")
+    return Result(PASS, detail)
+
+
 # -- main ------------------------------------------------------------------------
 
 
@@ -435,7 +458,7 @@ def run_checks(config_path: Path, cfg: AppConfig, permissions_only: bool, alarm_
         print("Next: `uv run yardwatch-check` for the full test.")
         return code
 
-    report = Report(8)
+    report = Report(9)
     guarded(report, "Config and areas", lambda: check_config(config_path, cfg))
     guarded(report, "Camera", check_camera, spec, cfg)
     guarded(report, "Microphone", check_microphone, spec, cfg)
@@ -444,6 +467,7 @@ def run_checks(config_path: Path, cfg: AppConfig, permissions_only: bool, alarm_
     guarded(report, "Recording", check_recording, spec, cfg, cfg.recording.folder / "tests")
     guarded(report, "Alarm sound", check_alarm, cfg, alarm_mode)
     guarded(report, "Disk, folders, sleep", check_readiness, cfg)
+    guarded(report, "Armed", check_armed, cfg)
     return report.summary()
 
 

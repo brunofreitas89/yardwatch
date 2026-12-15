@@ -39,6 +39,7 @@ class Visit:
     path: list[str] = field(default_factory=list)
     area_seconds: dict[str, float] = field(default_factory=dict)
     alarm_area_seconds: float = 0.0
+    in_alarm_disarmed: bool = False  # was in an alarm area while disarmed
     alarmed: bool = False  # this visit set off (or was present for) an alarm
     max_confidence: float = 0.0
     incidents: list[str] = field(default_factory=list)
@@ -73,6 +74,7 @@ class VisitTracker:
         self.current_incident = current_incident
         self._by_track: dict[int, Visit] = {}
         self.visit_count = 0
+        self.armed = True  # kept up to date by the main loop
 
     # -- queries -------------------------------------------------------------
 
@@ -159,6 +161,8 @@ class VisitTracker:
             v.checks += 1
             self._update_area(v, ts, area)
 
+        if in_alarm and not self.armed:
+            v.in_alarm_disarmed = True
         v.max_confidence = max(v.max_confidence, conf)
         incident = self.current_incident()
         if incident and incident not in v.incidents:
@@ -232,6 +236,7 @@ class VisitTracker:
             duration_s=round(v.duration, 1), path=v.path,
             area_seconds={k: round(s, 1) for k, s in v.area_seconds.items()},
             alarm_area_s=round(v.alarm_area_seconds, 1), alarm=v.alarmed,
+            alarm_area_while_disarmed=v.in_alarm_disarmed,
             max_confidence=round(v.max_confidence, 2), thumbnail=thumb,
             incidents=v.incidents,
         )
