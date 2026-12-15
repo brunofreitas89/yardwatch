@@ -117,7 +117,7 @@ class PeopleConfig(_Strict):
     # Recognise people who come back, by their looks.
     enabled: bool = True
     # Also compare faces, when one is large and clear enough.
-    faces: bool = False
+    faces: bool = True
     folder: Path = Path("people")
     # Visits, vectors and pictures older than this are deleted.
     retention_days: float = Field(30.0, gt=0)

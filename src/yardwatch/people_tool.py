@@ -284,8 +284,8 @@ def _run(args: argparse.Namespace, cfg: AppConfig, store: PeopleStore) -> int:
         print(f"Deleted the face data of {store.delete_faces()} visits. If yardwatch is running, it saves no more "
               "faces until it is restarted.")
         if cfg.people.faces:
-            print("Faces are still on in config.yaml, so it will after a restart. To stop that, set people.faces "
-                  "to false.")
+            print("Faces are still on in your settings, so it will after a restart. To stop that, set people.faces "
+                  "to false in config.yaml.")
         if store.traces_left:
             return _traces_notice()
     return 0

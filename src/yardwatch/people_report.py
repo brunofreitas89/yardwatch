@@ -17,8 +17,8 @@ from .people import Link, PeopleStore, Person
 
 LEGEND = """\
 ### People
-- **Person**: who the visit was matched to, by looks (clothes, build), and by face if the owner
-  turned that on. Numbers are given by the program, names by the owner. This is an estimate, not
+- **Person**: who the visit was matched to, by looks (clothes, build), and by face when one was
+  clear enough (the owner can turn that off). Numbers are given by the program, names by the owner. This is an estimate, not
   proof of identity: "matched by ..." can be wrong, "set by owner" is confirmed by the owner.
 - **possibly person N**: not sure enough. Do not count such a visit as person N's. Give it
   separately, e.g. "3 visits, and 1 more that may have been them".
