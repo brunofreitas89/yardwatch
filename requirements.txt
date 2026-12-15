@@ -26,6 +26,8 @@ defusedxml==0.7.1
     # via supervision
 filelock==4.5.3
     # via torch
+flatbuffers==26.12.11
+    # via onnxruntime
 fonttools==4.69.1
     # via matplotlib
 fsspec==2026.9.0
@@ -64,6 +66,7 @@ numpy==2.5.5
     #   contourpy
     #   lap
     #   matplotlib
+    #   onnxruntime
     #   opencv-python
     #   scipy
     #   supervision
@@ -113,12 +116,16 @@ nvidia-nvshmem-cu13==3.7.2 ; sys_platform == 'linux'
     # via torch
 nvidia-nvtx==13.2.86 ; (platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')
     # via cuda-toolkit
+onnxruntime==1.32.0
+    # via yardwatch
 opencv-python==5.1.0.95
     # via
     #   ultralytics
     #   yardwatch
 packaging==26.4
-    # via matplotlib
+    # via
+    #   matplotlib
+    #   onnxruntime
 pillow==13.0.0
     # via
     #   matplotlib
@@ -129,6 +136,8 @@ polars==2.2.0
     # via ultralytics
 polars-runtime-32==2.2.0
     # via polars
+protobuf==7.37.0
+    # via onnxruntime
 psutil==7.2.2
     # via ultralytics
 pydantic==2.14.4

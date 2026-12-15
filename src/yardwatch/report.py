@@ -17,6 +17,7 @@ from collections import Counter
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+from . import people_report
 from .config import load_config
 from .events import read_events
 from .floor import Distance, total
@@ -26,7 +27,7 @@ LEGEND = """\
 ### How to read this
 - **Visit**: one person, from when the camera first saw them until they were out of sight for a
   few seconds. Visit IDs are `v<date>-<time>-<track>`; the same real person coming back later gets
-  a new visit ID (the system does not recognise faces yet).
+  a new visit ID. See "People", if present, for who may be the same person.
 - **Path**: the named areas the person's feet were in, in order (areas are drawn by the owner;
   ones marked ALARM sound the siren). "-" means they stayed outside all named areas.
 - **Alarm**: yes if the person was in an alarm area while the siren was sounding.
@@ -81,8 +82,10 @@ def walked_distances(folder: Path, visit_ids: list[str]) -> dict[str, Distance]:
         return {}
 
 
-def render_day(events: list[dict], day: date, base: Path, walked: dict[str, Distance] | None = None) -> str:
-    """`walked`: distance per visit ID. The column is left out if none is known."""
+def render_day(events: list[dict], day: date, base: Path, walked: dict[str, Distance] | None = None,
+               people: tuple[dict, dict] | None = None) -> str:
+    """`walked`: distance per visit ID. `people`: from people_report.load(). Columns
+    are left out if nothing is known."""
     clips_by_incident: dict[str, list[dict]] = {}
     for e in events:
         if e["type"] == "clip_saved":
@@ -138,13 +141,16 @@ def render_day(events: list[dict], day: date, base: Path, walked: dict[str, Dist
             )
         lines.append("")
 
+    links, maybe = people or ({}, {})
+    lines += people_report.render_people(people_report.summarise(visits, links, maybe), distances)
+
     # Visits
     if visits:
         lines += [
             "### Visits", "",
             "| Start | Visit | Duration | Path | Time in areas | Alarm | Clip | Thumbnail |"
-            + (" Walked |" if show_walked else ""),
-            "|---|---|---|---|---|---|---|---|" + ("---|" if show_walked else ""),
+            + (" Walked |" if show_walked else "") + (" Person | How sure |" if links else ""),
+            "|---|---|---|---|---|---|---|---|" + ("---|" if show_walked else "") + ("---|---|" if links else ""),
         ]
         for v in sorted(visits, key=lambda v: v["start"]):
             areas = ", ".join(f"{k} {_dur(s)}" for k, s in (v.get("area_seconds") or {}).items() if s >= 0.5)
@@ -157,6 +163,7 @@ def render_day(events: list[dict], day: date, base: Path, walked: dict[str, Dist
                 f"{'yes' if v.get('alarm') else 'no'} | {'<br>'.join(clip_paths) or '-'} | "
                 f"{_rel(v.get('thumbnail'), base)} |"
                 + (f" {distances[v['visit']].describe()} |" if show_walked else "")
+                + people_report.visit_cells(links, v["visit"])
             )
         lines.append("")
     return "\n".join(lines)
@@ -182,6 +189,7 @@ def main(argv: list[str] | None = None) -> int:
     title = f"{days[0]:%Y-%m-%d}" + (f" to {days[-1]:%Y-%m-%d}" if len(days) > 1 else "")
     areas = ", ".join(f"{a.name} ({'ALARM' if a.alarm else 'logged'})" for a in cfg.areas) or "none"
 
+    show_people = False
     parts = [f"# Front yard activity report: {title}", "", f"Areas: {areas}", ""]
     if not args.no_legend:
         parts += [LEGEND]
@@ -189,7 +197,11 @@ def main(argv: list[str] | None = None) -> int:
         # Walk tests and checks are marked "test": true and left out.
         day_events = [e for e in read_events(cfg.events.folder, f"{d:%Y-%m-%d}") if not e.get("test")]
         visit_ids = [e["visit"] for e in day_events if e["type"] == "visit_end"]
-        parts.append(render_day(day_events, d, base, walked_distances(cfg.movement.folder, visit_ids)))
+        people = people_report.load(cfg.people.folder, visit_ids)
+        show_people = show_people or bool(people[0])
+        parts.append(render_day(day_events, d, base, walked_distances(cfg.movement.folder, visit_ids), people))
+    if show_people and not args.no_legend:
+        parts.insert(parts.index(LEGEND) + 1, people_report.LEGEND)
     text = "\n".join(parts).rstrip() + "\n"
     if args.out:
         args.out.write_text(text)

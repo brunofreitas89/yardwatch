@@ -345,6 +345,12 @@ class TrackStore:
                 )
         return refused
 
+    def delete(self, visit_ids: Iterable[str]) -> None:
+        """Delete visits with their positions, e.g. of a person to be forgotten."""
+        with self._write():
+            self._db.executemany("DELETE FROM visits WHERE visit_id = ?", [(v,) for v in visit_ids])
+        self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")  # or they stay readable in the -wal file
+
     def prune(self, retention_days: float, now: float | None = None, keep_views: Collection[int] = ()) -> int:
         """Delete visits older than `retention_days`, and views nothing uses any
         more except `keep_views`. Returns the number of visits deleted."""

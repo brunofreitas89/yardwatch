@@ -102,6 +102,7 @@ def run(
     from .detector import PersonDetector
     from .events import EventLog, WallClock
     from .movement import MovementRecorder
+    from .recognise import PeopleRecorder
     from .recorder import ClipManager, prune_recordings
     from .visits import VisitTracker
 
@@ -138,6 +139,9 @@ def run(
     )
     movement = MovementRecorder(cfg.movement, spec.describe(), wall, test=walk_test,
                                 visit_end_seconds=cfg.tracking.visit_end_seconds)
+    models_folder = Path(cfg.model.path).parent if "/" in cfg.model.path else Path("models")
+    people = PeopleRecorder(cfg.people, wall, models=models_folder, test=walk_test,
+                            movement=cfg.movement.folder if cfg.movement.enabled else None)
     machine = TriggerStateMachine(
         frames_to_trigger=cfg.trigger.frames_to_trigger,
         alarm_duration_seconds=cfg.alarm.duration_seconds,
@@ -193,6 +197,7 @@ def run(
                 area_labels, in_zone = areas.locate(detections, wh)
                 visits.update(ts, detections, area_labels, in_zone, frame.image)
                 movement.update(ts, detections, visits, frame.image)
+                people.update(ts, detections, visits, frame.image)
                 step = machine.update(bool(in_zone.any()))
             else:
                 visits.expire(ts)
@@ -283,6 +288,7 @@ def run(
         movement.close()
         events.emit("run_stop", wall(end_ts), triggers=triggers, visits=visits.visit_count,
                     clips=clips.clips_saved)
+        people.close()
         if show:
             import cv2
 

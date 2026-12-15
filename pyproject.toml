@@ -12,6 +12,7 @@ dependencies = [
     "pydantic==2.14.4",
     "ruamel.yaml==0.19.1",
     "lap==0.5.14",
+    "onnxruntime==1.32.0",
 ]
 
 [dependency-groups]
@@ -24,6 +25,7 @@ yardwatch-report = "yardwatch.report:main"
 yardwatch-check = "yardwatch.check:main"
 yardwatch-calibrate = "yardwatch.calibrate:main"
 yardwatch-map = "yardwatch.movement_map:main"
+yardwatch-people = "yardwatch.people_tool:main"
 
 [build-system]
 requires = ["hatchling"]

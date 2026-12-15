@@ -118,3 +118,13 @@ movement:
   retention_days: 30      # older tracks are deleted
   sample_seconds: 0.2     # time between saved positions of one person
   trail_seconds: 10       # how much of each path the preview shows (0 = none)
+
+people:
+  # Recognises people who come back, by clothes and build: uv run yardwatch-people
+  # Kept on this Mac only. false turns it off.
+  enabled: true
+  # Also compares faces. Face data is sensitive, and using it is restricted by
+  # law in many places, so this is off until you turn it on.
+  faces: false
+  folder: people
+  retention_days: 30      # older visits, pictures and vectors are deleted
