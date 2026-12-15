@@ -9,18 +9,20 @@ from yardwatch.alarm import AfplayAlarm, AlarmEvent, CompositeAlarm, Alarm
 from yardwatch.config import delete_area, load_config, save_area
 from yardwatch.source import parse_source
 
+from conftest import make_user_config
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_shipped_config_is_valid():
-    cfg = load_config(ROOT / "config.yaml")
+    cfg = load_config(ROOT / "config.example.yaml")
     assert cfg.model.inference_every_n_frames >= 1
     assert cfg.alarm.sound_file.is_absolute()
 
 
 def test_save_area_preserves_comments_and_other_areas(tmp_path):
     cfg_path = tmp_path / "config.yaml"
-    shutil.copy(ROOT / "config.yaml", cfg_path)
+    make_user_config(cfg_path)
     before = {a.name: a for a in load_config(cfg_path).areas}
     pts = [(0.1, 0.5), (0.9, 0.5), (0.9, 0.99), (0.1, 0.99)]
     save_area(cfg_path, "porch", pts)
@@ -35,7 +37,7 @@ def test_save_area_preserves_comments_and_other_areas(tmp_path):
 
 def test_save_area_updates_existing_and_keeps_alarm_flag(tmp_path):
     cfg_path = tmp_path / "config.yaml"
-    shutil.copy(ROOT / "config.yaml", cfg_path)
+    make_user_config(cfg_path)
     pts = [(0.2, 0.2), (0.4, 0.2), (0.3, 0.4)]
     save_area(cfg_path, "porch", pts, alarm=True)
     save_area(cfg_path, "porch", pts[::-1])  # alarm=None keeps the flag
@@ -58,7 +60,7 @@ def test_legacy_zone_config_migrates_to_alarm_area(tmp_path):
 
 def test_save_area_rejects_out_of_range(tmp_path):
     cfg_path = tmp_path / "config.yaml"
-    shutil.copy(ROOT / "config.yaml", cfg_path)
+    make_user_config(cfg_path)
     before = cfg_path.read_text()
     with pytest.raises(Exception):
         save_area(cfg_path, "bad", [(0.1, 0.1), (1.5, 0.1), (0.5, 0.5)])
@@ -193,7 +195,7 @@ def test_composite_isolates_failing_sink():
 def test_deleting_last_area_keeps_yaml_valid(tmp_path):
     # Regression: ruamel wrote an empty commented list as invalid YAML.
     cfg_path = tmp_path / "config.yaml"
-    shutil.copy(ROOT / "config.yaml", cfg_path)
+    make_user_config(cfg_path)
     for a in load_config(cfg_path).areas:
         assert delete_area(cfg_path, a.name)
     cfg = load_config(cfg_path)

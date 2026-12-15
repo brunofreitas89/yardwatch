@@ -76,8 +76,12 @@ def check_areas(config_path: Path, source: int | str, reference: Path) -> bool:
                     return False
                 continue
 
-            lines = ["Camera moved? Check the areas still sit on the ground where they should.",
-                     "ENTER/K: keep and start watching | E: redraw alarm area | Q: quit"]
+            if any(a.alarm for a in cfg.areas):
+                lines = ["Camera moved? Check the areas still sit on the ground where they should.",
+                         "ENTER/K: keep and start watching | E: redraw alarm area | Q: quit"]
+            else:
+                lines = ["No alarm area yet. Press E to draw the yard (where a person sets off the alarm).",
+                         "E: draw alarm area | Q: quit"]
             if len(cfg.areas) > 1:
                 lines.append("Redraw one: " + "  ".join(
                     f"{i}={a.name}" for i, a in enumerate(cfg.areas[:9], start=1)))
@@ -86,6 +90,9 @@ def check_areas(config_path: Path, source: int | str, reference: Path) -> bool:
             cv2.imshow(WINDOW, _overlay(last, cfg, lines))
             key = cv2.waitKey(1 if spec.kind != "file" else 30) & 0xFF
 
+            if key in KEEP_KEYS and not any(a.alarm for a in cfg.areas):
+                note = "Draw an alarm area first (E)"
+                continue
             if key in KEEP_KEYS:
                 log.info("areas kept: %s", ", ".join(a.name for a in cfg.areas))
                 return True
@@ -94,20 +101,24 @@ def check_areas(config_path: Path, source: int | str, reference: Path) -> bool:
 
             target = None
             if key == ord("e"):
-                target = next((a for a in cfg.areas if a.alarm), None)
+                first = next((a for a in cfg.areas if a.alarm), None)
+                # No alarm area yet (fresh config): E draws the yard.
+                target = (first.name, True) if first else ("yard", True)
             elif ord("1") <= key <= ord("9") and key - ord("1") < len(cfg.areas):
-                target = cfg.areas[key - ord("1")]
+                a = cfg.areas[key - ord("1")]
+                target = (a.name, a.alarm)
             if target is None:
                 continue
+            name, alarm = target
 
             # Freeze the current frame and draw on it.
             cv2.destroyWindow(WINDOW)
             cv2.waitKey(1)
-            saved = edit_area(config_path, last, target.name, target.alarm, reference, start_empty=True)
+            saved = edit_area(config_path, last, name, alarm, reference, start_empty=True)
             cfg = load_config(config_path)
-            note = f"'{target.name}' updated - ENTER to start" if saved else f"'{target.name}' unchanged"
+            note = f"'{name}' updated - ENTER to start" if saved else f"'{name}' unchanged"
             if saved:
-                log.info("area '%s' redrawn at startup", target.name)
+                log.info("area '%s' redrawn at startup", name)
             cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)
     finally:
         cap.release()

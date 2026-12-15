@@ -34,6 +34,13 @@ Without uv: `python3.12 -m venv .venv && .venv/bin/pip install -r requirements.t
 
 The model weights (`models/yolo26n.pt`, about 5 MB) download automatically on first run.
 
+### Your config file
+
+The repo ships `config.example.yaml`. The first time you run any yardwatch
+command, it's copied to `config.yaml`. That file is yours: your areas and
+settings live there, and it's in `.gitignore`, so `git pull` never overwrites
+it. See [Updating](#updating).
+
 ### Alarm sound
 
 A generated siren ships at `sounds/alarm.wav`, with `yelp` and `hilo` variants
@@ -45,7 +52,8 @@ point `alarm.sound_file` at your own WAV/MP3. See [sounds/README.md](sounds/READ
 macOS only lets apps it has approved use the camera. The approval goes to the app
 you run the command from: Terminal, iTerm, VS Code and so on.
 
-1. Run `uv run yardwatch-zone` once. macOS should ask for camera access. Click **Allow**.
+1. Run `uv run yardwatch-check --permissions` once. macOS should ask for camera
+   and microphone access. Click **Allow** for both.
 2. If you're never asked, or the camera fails to open: open **System Settings →
    Privacy & Security → Camera**, turn on your terminal app, then **quit and
    reopen** the terminal app.
@@ -57,7 +65,8 @@ process that starts it needs the permission instead.
 
 Clips record sound from the webcam's microphone (`recording.audio_device`, by
 default `"HD Pro Webcam C920"`). macOS asks for **Microphone** access the first
-time, the same way it does for the camera. If access is denied or the device
+time, the same way it does for the camera (`yardwatch-check --permissions`
+asks for both at once). If access is denied or the device
 name is wrong, yardwatch logs an error and **keeps recording video without
 sound**. To list the device names:
 
@@ -115,7 +124,60 @@ line, not the sidewalk).
 
 To draw it on a recorded video instead: `uv run yardwatch-zone --source clip.mp4`.
 
-## 2. Run
+## 2. Check everything works
+
+```bash
+uv run yardwatch-check --permissions   # just trigger the camera + microphone prompts
+uv run yardwatch-check                 # full readiness test
+uv run yardwatch-check --alarm loud    # ...and play the siren at real volume
+```
+
+The full check tests each part once, the way a real run uses it, and prints
+**PASS / WARN / FAIL** with a fix for anything that isn't right:
+
+| Step | What it checks |
+|---|---|
+| Config and areas | `config.yaml` is valid and has an alarm area; lists settings from `config.example.yaml` you don't have yet |
+| Camera | opens, resolution, frame rate, picture not black |
+| Microphone | records 3s (clap or talk) and checks it isn't silent. macOS records silence when access is off |
+| ffmpeg | installed, with the Mac's hardware encoder |
+| Person detection | the model finds the people in a sample photo; speed on MPS |
+| Recording | a 5s clip with video and sound, saved in `recordings/tests/` for you to watch |
+| Alarm sound | plays the siren for 2s, quietly or at real volume (it asks), and asks if you heard it |
+| Disk, folders, sleep | free space, writable folders, whether the Mac will sleep or is on battery |
+
+It exits with code 1 if anything failed, so you can script it.
+
+### Walk test: the end-to-end check
+
+```bash
+uv run yardwatch --show --walk-test
+```
+
+Runs the real thing (area check, camera, tracking, recording) while you walk
+out and into the yard. The differences:
+
+- **A short chirp instead of the siren.**
+- **Kept apart:** events are marked `"test": true` and left out of reports.
+  Clips go to `recordings/tests/` and snapshots to `snapshots/tests/`.
+- **Stops by itself** after the first alarm, plus the clip's post-roll, and
+  prints a timeline:
+
+```
+Walk test timeline
+  14:02:01  person #3 seen in street  [v20261215-140201-3]
+  14:02:04  #3 entered yard (alarm area)
+  14:02:05  ALARM (people in alarm area: 1; snapshot snapshots/tests/...jpg)
+  14:02:16  alarm ended after 11.2s
+  14:02:26  clip saved: recordings/tests/2026-12-15/i20261215-140156.mp4 (30.1s)
+
+PASS: you were detected in the alarm area and the alarm fired.
+```
+
+This is the only check that proves your outline is in the right place for
+where the camera points, so run it after each time the camera moves.
+
+## 3. Run
 
 ```bash
 uv run yardwatch                # headless (default)
@@ -180,7 +242,7 @@ By default (`alarm.force_system_volume: true`), the Mac's output volume is set t
 100% and unmuted while the alarm plays, then put back. Without that, a muted Mac
 would sound a silent alarm. `alarm.volume` is passed to `afplay -v`.
 
-## 3. Test on a video file
+## 4. Test on a video file
 
 Run the whole pipeline on a recording instead of the camera:
 
@@ -336,16 +398,22 @@ Covered without a camera:
 - visits: confirmation, path, debounced area changes, time per area, timeouts
 - clip timing: pre/post-roll, merging, splitting, pruning; retention; the report
 - a real ffmpeg recording with a synthetic tone in place of the microphone
+- the startup area check and the editor, driven by scripted keys and clicks
+- config bootstrap from the example; the settings-you're-missing list
+- `yardwatch-check` steps (recording uses synthetic frames and a tone)
+- the walk test end to end on a generated video, and its timeline
 
 ## Project layout
 
 ```
-config.yaml                 settings (areas written by yardwatch-zone)
+config.example.yaml         stock settings, copied to config.yaml on first run
+config.yaml                 your settings and areas (not in git)
 src/yardwatch/
   app.py                    main loop, CLI (yardwatch)
   zone_tool.py              area editor (yardwatch-zone)
   startup.py                live keep-or-redraw area check before watching
   report.py                 Markdown activity report (yardwatch-report)
+  check.py                  readiness and permission check (yardwatch-check)
   config.py                 pydantic config models, comment-preserving save
   source.py                 camera / RTSP / file sources, reconnect, latest-frame reader
   detector.py               YOLO + ByteTrack → supervision Detections with track IDs
@@ -369,6 +437,18 @@ quickly, so do slow network work in a thread, and `stop()`. Then add it in
 `build_alarm()` in `app.py`. `AlarmEvent` carries the time, the number of people
 in the zone, and the snapshot path. `CompositeAlarm` keeps one failing sink from
 affecting the others.
+
+## Updating
+
+```bash
+git pull
+uv sync
+uv run yardwatch-check
+```
+
+`git pull` only updates `config.example.yaml`, never your `config.yaml`. If a
+new version adds settings, they run on their defaults, and `yardwatch-check`
+lists them so you can copy any you want to change from the example.
 
 ## Dependencies and licence
 

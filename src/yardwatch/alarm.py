@@ -61,6 +61,28 @@ class LogAlarm(Alarm):
         pass
 
 
+class ChirpAlarm(Alarm):
+    """Walk-test stand-in for the siren: one short system sound per trigger."""
+
+    SOUND = Path("/System/Library/Sounds/Glass.aiff")
+
+    def __init__(self, sound: Path | None = None) -> None:
+        self.sound = Path(sound or self.SOUND)
+
+    def trigger(self, event: AlarmEvent) -> None:
+        if not self.sound.exists():
+            log.warning("walk test: chirp sound %s not found", self.sound)
+            return
+        try:
+            subprocess.Popen(["afplay", str(self.sound)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            log.exception("walk test: could not play chirp")
+
+    def stop(self) -> None:
+        pass
+
+
 class CompositeAlarm(Alarm):
     """Fans out to several alarms; one failing sink never blocks the others."""
 

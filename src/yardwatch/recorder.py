@@ -550,6 +550,9 @@ def prune_recordings(folder: Path, retention_days: float, max_total_gb: float, n
     for d in folder.iterdir():
         if not d.is_dir() or d.name.startswith("."):
             continue
+        if d.name == "tests":  # walk-test / yardwatch-check clips: same rules, own budget
+            deleted += prune_recordings(d, retention_days, max_total_gb, now)
+            continue
         try:
             day = datetime.strptime(d.name, "%Y-%m-%d").date()
         except ValueError:

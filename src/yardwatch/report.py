@@ -162,7 +162,9 @@ def main(argv: list[str] | None = None) -> int:
     if not args.no_legend:
         parts += [LEGEND]
     for d in days:
-        parts.append(render_day(read_events(cfg.events.folder, f"{d:%Y-%m-%d}"), d, base))
+        # Walk tests and checks are marked "test": true and left out.
+        day_events = [e for e in read_events(cfg.events.folder, f"{d:%Y-%m-%d}") if not e.get("test")]
+        parts.append(render_day(day_events, d, base))
     text = "\n".join(parts).rstrip() + "\n"
     if args.out:
         args.out.write_text(text)

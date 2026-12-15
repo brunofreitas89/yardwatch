@@ -10,13 +10,15 @@ import pytest
 from yardwatch import startup, zone_tool
 from yardwatch.config import load_config
 
+from conftest import make_user_config
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
     cfg_path = tmp_path / "config.yaml"
-    shutil.copy(ROOT / "config.yaml", cfg_path)
+    make_user_config(cfg_path)
     video = tmp_path / "clip.mp4"
     vw = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"mp4v"), 10, (640, 360))
     for i in range(10):

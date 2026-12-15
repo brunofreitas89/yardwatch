@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import supervision as sv
 
-from .alarm import AfplayAlarm, Alarm, AlarmEvent, CompositeAlarm, LogAlarm
+from .alarm import AfplayAlarm, Alarm, AlarmEvent, ChirpAlarm, CompositeAlarm, LogAlarm
 from .config import AppConfig, load_config
 from .logging_setup import setup_logging
 from .source import open_source, parse_source
@@ -26,9 +26,12 @@ log = logging.getLogger("yardwatch")
 WINDOW = "yardwatch"
 
 
-def build_alarm(cfg: AppConfig, mute: bool) -> Alarm:
+def build_alarm(cfg: AppConfig, mute: bool, walk_test: bool = False) -> Alarm:
     sinks: list[Alarm] = [LogAlarm()]
-    if not mute:
+    if walk_test:
+        if not mute:
+            sinks.append(ChirpAlarm())
+    elif not mute:
         if not cfg.alarm.sound_file.exists():
             raise FileNotFoundError(
                 f"Alarm sound not found: {cfg.alarm.sound_file}\n"
@@ -86,7 +89,14 @@ def build_recorder(cfg: AppConfig, spec, no_record: bool):
     )
 
 
-def run(cfg: AppConfig, show: bool, mute: bool, stop: threading.Event, no_record: bool = False) -> int:
+def run(
+    cfg: AppConfig,
+    show: bool,
+    mute: bool,
+    stop: threading.Event,
+    no_record: bool = False,
+    walk_test: bool = False,
+) -> int:
     # Imported here so `--help` and config errors don't wait for torch to load.
     from .annotate import FrameAnnotator, save_snapshot
     from .detector import PersonDetector
@@ -100,7 +110,11 @@ def run(cfg: AppConfig, show: bool, mute: bool, stop: threading.Event, no_record
             "No alarm area configured. Draw one with: uv run yardwatch-zone --area yard --alarm"
         )
     spec = parse_source(cfg.source)
-    alarm = build_alarm(cfg, mute)
+    # Walk test: chirp instead of siren; clips, thumbnails and snapshots go to
+    # tests/ folders; events are marked "test": true so reports skip them.
+    clips_folder = cfg.recording.folder / "tests" if walk_test else cfg.recording.folder
+    snapshots_folder = cfg.snapshots.folder / "tests" if walk_test else cfg.snapshots.folder
+    alarm = build_alarm(cfg, mute, walk_test)
     detector = PersonDetector(cfg.model.path, cfg.model.confidence, cfg.model.imgsz, cfg.model.device)
     annotator = FrameAnnotator()
     recorder = build_recorder(cfg, spec, no_record)
@@ -111,11 +125,11 @@ def run(cfg: AppConfig, show: bool, mute: bool, stop: threading.Event, no_record
     video_clock = [0.0]
     clock = time.monotonic if source.is_live else (lambda: video_clock[0])
     wall = WallClock(live=source.is_live)
-    events = EventLog(cfg.events.folder)
-    clips = ClipManager(recorder, cfg.recording, wall, events, cfg.recording.folder)
+    events = EventLog(cfg.events.folder, extra={"test": True} if walk_test else None, keep=walk_test)
+    clips = ClipManager(recorder, cfg.recording, wall, events, clips_folder)
     visits = VisitTracker(
         events, wall,
-        thumbs_dir=lambda day: cfg.recording.folder / f"{day:%Y-%m-%d}" / "thumbs",
+        thumbs_dir=lambda day: clips_folder / f"{day:%Y-%m-%d}" / "thumbs",
         visit_end_seconds=cfg.tracking.visit_end_seconds,
         min_visit_checks=cfg.tracking.min_visit_checks,
         area_debounce_checks=cfg.tracking.area_debounce_checks,
@@ -138,6 +152,10 @@ def run(cfg: AppConfig, show: bool, mute: bool, stop: threading.Event, no_record
         cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
 
     recording_desc = type(recorder).__name__.replace("Recorder", "").lower() or "off"
+    if walk_test:
+        log.info("WALK TEST: walk into the alarm area. No siren; it stops by itself after the "
+                 "alarm and the clip's post-roll (%.0fs). q/Ctrl+C ends it early.",
+                 cfg.recording.post_roll_seconds)
     log.info(
         "started source=%s preview=%s mute=%s recording=%s every_n=%d frames_to_trigger=%d cooldown=%.0fs areas=%s",
         spec.describe(), show, mute, recording_desc, cfg.model.inference_every_n_frames,
@@ -211,7 +229,7 @@ def run(cfg: AppConfig, show: bool, mute: bool, stop: threading.Event, no_record
                 )
                 snapshot = None
                 try:
-                    snapshot = save_snapshot(annotated, cfg.snapshots.folder, cfg.snapshots.jpeg_quality)
+                    snapshot = save_snapshot(annotated, snapshots_folder, cfg.snapshots.jpeg_quality)
                 except Exception:
                     log.exception("failed to save snapshot")
                 log.warning(
@@ -239,6 +257,13 @@ def run(cfg: AppConfig, show: bool, mute: bool, stop: threading.Event, no_record
                     log.info("quit from preview window")
                     break
 
+            # Walk test ends once the alarm has fired, finished, and the clip's
+            # incident has closed (post-roll after the last sighting).
+            if (walk_test and triggers and machine.state is not State.ALARMING
+                    and clips.current_id is None):
+                log.info("walk test complete")
+                break
+
             meter.maybe_log(machine.state)
             if time.monotonic() - last_retention > 3600:
                 last_retention = time.monotonic()
@@ -257,7 +282,59 @@ def run(cfg: AppConfig, show: bool, mute: bool, stop: threading.Event, no_record
 
             cv2.destroyAllWindows()
             cv2.waitKey(1)
+    if walk_test:
+        return print_walk_test(events.records or [], cfg)
     return 0
+
+
+def print_walk_test(records: list[dict], cfg: AppConfig) -> int:
+    """Timeline of a walk test, and whether it passed (the alarm fired)."""
+    alarm_names = {a.name for a in cfg.areas if a.alarm}
+    base = Path.cwd()
+
+    def rel(p) -> str:
+        try:
+            return str(Path(p).resolve().relative_to(base))
+        except (ValueError, TypeError):
+            return str(p)
+
+    lines = []
+    who: dict[str, str] = {}
+    for e in records:
+        t, kind = e["ts"][11:19], e["type"]
+        p = who.get(e.get("visit"), "person")
+        if kind == "visit_start":
+            who[e.get("visit")] = f"#{e.get('track')}"
+            where = f" in {e['area']}" if e.get("area") else " (outside all areas)"
+            lines.append(f"{t}  person #{e.get('track')} seen{where}  [{e.get('visit')}]")
+        elif kind == "area_enter":
+            tag = " (alarm area)" if e.get("area") in alarm_names else ""
+            lines.append(f"{t}  {p} entered {e.get('area')}{tag}")
+        elif kind == "area_exit":
+            lines.append(f"{t}  {p} left {e.get('area')}")
+        elif kind == "alarm_start":
+            lines.append(f"{t}  ALARM (people in alarm area: {e.get('people')}; snapshot {rel(e.get('snapshot'))})")
+        elif kind == "alarm_end":
+            lines.append(f"{t}  alarm ended after {e.get('duration_s')}s")
+        elif kind == "clip_saved":
+            lines.append(f"{t}  clip saved: {rel(e.get('clip'))} ({e.get('duration_s')}s)")
+        elif kind == "visit_end":
+            lines.append(f"{t}  {p} gone: path {' > '.join(e.get('path') or []) or '-'}, "
+                         f"{e.get('duration_s')}s")
+    print("\nWalk test timeline")
+    print("\n".join("  " + line for line in lines) or "  (nobody was seen)")
+    fired = any(e["type"] == "alarm_start" for e in records)
+    clip = any(e["type"] == "clip_saved" for e in records)
+    if fired:
+        print("\nPASS: you were detected in the alarm area and the alarm fired."
+              + ("" if clip or not cfg.recording.enabled else " (no clip was saved: check the log)"))
+        return 0
+    seen = any(e["type"] == "visit_start" for e in records)
+    print("\nNO ALARM: " + (
+        "you were seen, but never stood in an alarm area long enough. Check the area "
+        "outline in the preview: it's your feet that must be inside it." if seen else
+        "nobody was detected. Check the camera view and lighting."))
+    return 1
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -270,6 +347,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     check = p.add_mutually_exclusive_group()
     check.add_argument("--check", action="store_true",
                        help="show the area check before watching, even without --show")
+    p.add_argument("--walk-test", action="store_true",
+                   help="end-to-end test: walk into the yard; chirp instead of siren, "
+                        "results kept apart from real events, stops after one alarm")
     check.add_argument("--no-check", action="store_true",
                        help="skip the area check that --show starts with")
     return p.parse_args(argv)
@@ -321,7 +401,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         return run(cfg, show=show, mute=args.mute, stop=stop,
-                   no_record=args.no_record)
+                   no_record=args.no_record, walk_test=args.walk_test)
     except (FileNotFoundError, ValueError, RuntimeError) as e:
         log.error("%s", e)
         return 1

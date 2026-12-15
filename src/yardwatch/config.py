@@ -6,6 +6,8 @@ so the app behaves the same no matter which directory it is launched from.
 
 from __future__ import annotations
 
+import shutil
+import sys
 from pathlib import Path
 from typing import Literal
 
@@ -189,8 +191,56 @@ def _yaml() -> YAML:
     return y
 
 
+EXAMPLE_NAME = "config.example.yaml"
+
+
+def ensure_config(path: Path) -> bool:
+    """Create the user's config from the stock example if it doesn't exist yet.
+
+    config.yaml is untracked (see .gitignore), so `git pull` only ever updates
+    config.example.yaml and never the user's areas or settings. Returns True if
+    the file was created.
+    """
+    path = Path(path)
+    example = path.with_name(EXAMPLE_NAME)
+    if path.exists() or not example.exists():
+        return False
+    shutil.copyfile(example, path)
+    print(
+        f"Created {path} from {example.name}. It's yours to edit; git won't touch it.\n"
+        "Next: draw your alarm area with `uv run yardwatch-zone`.",
+        file=sys.stderr,
+    )
+    return True
+
+
+def missing_settings(path: Path) -> list[str]:
+    """Settings in config.example.yaml that the user's config doesn't set
+    (they run on their defaults). Dotted names, e.g. 'recording.fps'."""
+    path = Path(path)
+    example = path.with_name(EXAMPLE_NAME)
+    if not (path.exists() and example.exists()) or path.resolve() == example.resolve():
+        return []
+    y = _yaml()
+    mine = _migrate_legacy_zone(y.load(path.read_text()) or {})
+    stock = y.load(example.read_text()) or {}
+
+    def walk(a, b, prefix: str) -> list[str]:
+        out = []
+        for key, value in a.items():
+            name = f"{prefix}{key}"
+            if key not in b:
+                out.append(name)
+            elif isinstance(value, dict) and isinstance(b[key], dict):
+                out += walk(value, b[key], name + ".")
+        return out
+
+    return walk(stock, mine, "")
+
+
 def load_config(path: Path) -> AppConfig:
     path = Path(path)
+    ensure_config(path)
     if not path.exists():
         raise FileNotFoundError(f"Config file not found: {path}")
     raw = _migrate_legacy_zone(_yaml().load(path.read_text()) or {})

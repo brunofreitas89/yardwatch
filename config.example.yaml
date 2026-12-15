@@ -1,4 +1,9 @@
 # yardwatch configuration. Relative paths are relative to this file.
+#
+# This is the stock file. On first run it's copied to config.yaml, which is
+# yours: it's not tracked by git, so `git pull` never overwrites your areas or
+# settings. New settings added here later run on their defaults until you copy
+# them across; `uv run yardwatch-check` lists any you're missing.
 
 # Video source: a camera index (0 = first camera), an rtsp:// URL,
 # or a path to a video file (for testing).
@@ -27,32 +32,14 @@ model:
   device: auto            # auto (MPS if available, else CPU) | mps | cpu
   inference_every_n_frames: 3
 
-areas:
-  # Named areas, drawn with: uv run yardwatch-zone --area NAME
-  # alarm: true  -> a person standing here sounds the alarm
-  # alarm: false -> only logged (shows up in the person's path in the reports)
-  # Points are normalized 0..1 (x, y). If areas overlap, the first one listed wins
-  # for the path log, so list small areas (porch) before big ones (yard).
-  - name: yard
-    alarm: true
-    points:
-      - [0.8749, 0.235]
-      - [0.774, 0.1739]
-      - [0.6724, 0.1293]
-      - [0.5653, 0.1071]
-      - [0.4793, 0.0946]
-      - [0.3831, 0.0821]
-      - [0.2869, 0.0834]
-      - [0.2291, 0.0904]
-      - [0.1798, 0.2225]
-      - [0.111, 0.3811]
-      - [0.0438, 0.5438]
-      - [0.0281, 0.5814]
-      - [0.2009, 0.9416]
-      - [0.6568, 0.993]
-      - [0.9914, 0.9833]
-      - [0.9945, 0.5953]
-      - [0.9586, 0.395]
+# Named areas, drawn with: uv run yardwatch-zone --area NAME [--alarm]
+# alarm: true  -> a person standing here sounds the alarm
+# alarm: false -> only logged (shows up in the person's path in the reports)
+# Points are normalized 0..1 (x, y). If areas overlap, the first one listed wins
+# for the path log, so list small areas (porch) before big ones (yard).
+# None yet: draw your alarm area with `uv run yardwatch-zone`.
+areas: []
+
 trigger:
   # Number of consecutive inference checks with a person's feet in the zone
   # before the alarm sounds. At ~30 fps with every 3rd frame checked,
@@ -74,9 +61,8 @@ alarm:
   # Hard cap for one incident, even if a person is still detected (e.g. a
   # false positive that never moves). 0 = no cap.
   max_duration_seconds: 300
-#  volume: 1.0
-  volume: 0.20
-  # afplay -v multiplier
+  # afplay -v multiplier (1.0 = the file's own level).
+  volume: 1.0
   # Raise the Mac's output volume to 100% (and unmute) while the alarm plays,
   # then restore it.
   force_system_volume: true
@@ -115,7 +101,7 @@ recording:
   fps: 30
   video_bitrate: 4M
   segment_seconds: 4      # size of the rolling pieces kept on disk
-  buffer_seconds: 30      # rolling buffer kept while nobody is around
+  buffer_seconds: 60      # rolling buffer kept while nobody is around
   # Old clips are deleted when either limit is reached.
   retention_days: 14
   max_total_gb: 20

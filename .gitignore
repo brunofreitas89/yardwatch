@@ -10,3 +10,6 @@ recordings/
 events/
 .DS_Store
 .idea/
+
+# Your own settings and areas (created from config.example.yaml on first run)
+config.yaml

@@ -21,6 +21,7 @@ dev = ["pytest==9.2.0"]
 yardwatch = "yardwatch.app:main"
 yardwatch-zone = "yardwatch.zone_tool:main"
 yardwatch-report = "yardwatch.report:main"
+yardwatch-check = "yardwatch.check:main"
 
 [build-system]
 requires = ["hatchling"]

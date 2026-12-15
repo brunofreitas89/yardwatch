@@ -43,13 +43,20 @@ def iso(dt: datetime) -> str:
 
 
 class EventLog:
-    def __init__(self, folder: Path) -> None:
+    def __init__(self, folder: Path, extra: dict | None = None, keep: bool = False) -> None:
+        """`extra` is added to every record (walk tests add {"test": True});
+        with keep=True records are also kept in `self.records`."""
         self.folder = Path(folder)
         self.folder.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()  # clip_saved is emitted from a worker thread
+        self.extra = dict(extra or {})
+        self.records: list[dict] | None = [] if keep else None
 
     def emit(self, type_: str, when: datetime, **fields) -> dict:
-        record = {"ts": iso(when), "type": type_, **fields}
+        record = {"ts": iso(when), "type": type_, **fields, **self.extra}
+        if self.records is not None:
+            with self._lock:
+                self.records.append(record)
         line = json.dumps(record, ensure_ascii=False, default=str)
         path = self.folder / f"{when:%Y-%m-%d}.jsonl"
         try:
