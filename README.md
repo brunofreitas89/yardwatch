@@ -233,8 +233,9 @@ Good to know:
 - If that file can't be read or is damaged, yardwatch logs an error and stays **armed**.
   Arm or disarm again to replace the file.
 - A walk test always tests the alarm, even when disarmed.
-- Runs on a video file don't read or change the real state. They start armed,
-  and `A` works for that run only.
+- Runs on a video file don't read or change the real state. They start armed
+  (or, with `--video-start`, however the [schedule](#schedule) says), and `A`
+  works for that run only.
 
 ### Schedule
 
@@ -387,7 +388,7 @@ sight for `tracking.visit_end_seconds` (5s). Each visit records:
 | `visit_start` | visit, track, area |
 | `area_enter` / `area_exit` | visit, area |
 | `visit_end` | visit, start, end, duration_s, path, area_seconds, alarm_area_s, alarm, alarm_area_while_disarmed, thumbnail, incidents |
-| `arm_state` | armed, cause (`manual`, `schedule`, ...), by, until; `carried_over` marks the repeat at the start of each day. `run_start` has these fields too |
+| `arm_state` | armed, cause (`manual`, `schedule`, ...), by, until; `cause_only` marks a new cause without a switch (the schedule taking over from a manual choice), `carried_over` the repeat at the start of each day. `run_start` has these fields too |
 | `alarm_start` / `alarm_end` | visits, people, snapshot, incident / duration_s |
 | `clip_saved` | incident, clip, start, end, duration_s, visits |
 

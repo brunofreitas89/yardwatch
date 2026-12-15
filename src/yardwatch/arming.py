@@ -240,24 +240,26 @@ class Arming:
 
     # -- watching the file --
 
-    def watch(self, on_disarm: Callable[[], None]) -> None:
-        """Follow the state from a thread, and call `on_disarm` when it changes to
+    def watch(self, silence: Callable[[], None]) -> None:
+        """Follow the state from a thread, and call `silence` on every look while
         disarmed. The main loop only runs when a frame arrives, so without this a
-        camera that drops out mid-alarm would leave the siren deaf to `disarm`."""
+        camera that drops out mid-alarm would leave the siren deaf to `disarm`.
+
+        Every look, not only when it changes: the main loop may have decided to
+        sound the siren just before the disarm and start it just after. `silence`
+        must therefore be cheap when there is nothing to stop."""
         if self.fixed is not None or self._thread is not None:
             return
-        self._thread = threading.Thread(target=self._watch, args=(on_disarm,),
+        self._thread = threading.Thread(target=self._watch, args=(silence,),
                                         name="arming", daemon=True)
         self._thread.start()
 
-    def _watch(self, on_disarm: Callable[[], None]) -> None:
-        armed = self.at(datetime.now()).armed
+    def _watch(self, silence: Callable[[], None]) -> None:
         while not self._stop.wait(POLL_SECONDS):
             try:
                 self.reload()
-                was, armed = armed, self.at(datetime.now()).armed
-                if was and not armed:
-                    on_disarm()
+                if not self.at(datetime.now()).armed:
+                    silence()
             except Exception:
                 log.exception("arm state watcher failed; trying again")
 

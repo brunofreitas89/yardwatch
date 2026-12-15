@@ -17,7 +17,7 @@ from yardwatch.events import read_events
 from yardwatch.schedule import Schedule
 
 from conftest import make_user_config
-from test_arming import FakeDetector, SpyAlarm
+from test_arming import FakeDetector, SpyAlarm, live  # noqa: F401 (fixture)
 
 NY = ZoneInfo("America/New_York")  # clocks: 2026-03-08 02:00->03:00, 2026-11-01 02:00->01:00
 NIGHT = {"from": "23:00", "to": "06:00"}
@@ -231,3 +231,26 @@ def test_video_start_needs_a_file(tmp_path):
     cfg = load_config(make_user_config(tmp_path / "config.yaml"))
     with pytest.raises(ValueError, match="video file"):
         app.run(cfg, show=False, mute=True, stop=threading.Event(), video_start=datetime(2026, 1, 1))
+
+
+def test_live_camera_follows_the_schedule(live):  # noqa: F811
+    cfg, alarm, go = live
+    later = [datetime.now() + timedelta(hours=h) for h in (2, 3)]
+    cfg.arming.schedule = ArmingConfig(
+        schedule=[{"from": f"{later[0]:%H:%M}", "to": f"{later[1]:%H:%M}"}]).schedule
+    events = go(20, {})
+    assert events[0]["armed"] is False and events[0]["cause"] == SCHEDULE
+    assert "trigger" not in alarm.calls
+
+
+def test_schedule_taking_over_from_a_manual_choice_is_logged(live):  # noqa: F811
+    cfg, alarm, go = live
+    cfg.arming.schedule = ArmingConfig(schedule=[{"from": "00:00", "to": "24:00"}]).schedule
+    now = time.time()
+    write_choice(cfg.arming.state_file, Choice(True, now, "command", until=now + 1.5))
+    events = go(120, {})
+    assert (events[0]["cause"], events[0]["by"]) == (MANUAL, "command")
+    changes = [e for e in events if e["type"] == "arm_state"]
+    assert [(e["armed"], e["cause"], e["cause_only"]) for e in changes] == [(True, SCHEDULE, True)]
+    assert alarm.calls.count("trigger") == 1 and alarm.sounding is False  # went on until shutdown
+    assert [e["type"] for e in events].count("alarm_start") == 1

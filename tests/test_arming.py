@@ -220,6 +220,53 @@ def test_disarm_silences_then_arm_alarms_again(live):
     assert kinds == ["alarm_start", "arm_state", "alarm_end", "arm_state", "alarm_start"]
     changes = [(e["armed"], e["cause"], e["by"]) for e in events if e["type"] == "arm_state"]
     assert changes == [(False, "manual", "command"), (True, "manual", "command")]
+    visit = next(e for e in events if e["type"] == "visit_end")
+    assert visit["alarm"] is True and visit["alarm_area_while_disarmed"] is True
+
+
+def stall_until_silent(alarm, seen, seconds=3):
+    """No frames arrive for a while; notes how long the siren went on sounding."""
+    t0 = time.monotonic()
+    while alarm.sounding and time.monotonic() - t0 < seconds:
+        time.sleep(0.02)
+    seen["silent"] = not alarm.sounding
+
+
+def test_disarm_silences_while_the_camera_is_stalled(live):
+    cfg, alarm, go = live
+    seen = {}
+
+    def stall():
+        seen["before"] = alarm.sounding
+        write_choice(cfg.arming.state_file, Choice(False, time.time(), "command"))
+        stall_until_silent(alarm, seen)
+
+    go(21, {20: stall})
+    assert seen == {"before": True, "silent": True}
+
+
+@pytest.mark.parametrize("method", ["trigger", "extend"])
+def test_siren_that_starts_just_after_a_disarm_is_stopped(live, monkeypatch, method):
+    """The loop has decided to sound the siren; the disarm (and the watcher's
+    first look at it) lands before the sound starts, and then the camera stalls."""
+    cfg, alarm, go = live
+    original, seen = getattr(alarm, method), {}
+    late = threading.Event()
+
+    def slow(arg):
+        if not late.is_set():
+            write_choice(cfg.arming.state_file, Choice(False, time.time(), "command"))
+            time.sleep(3 * arming.POLL_SECONDS)
+            original(arg)
+            late.set()
+            seen["started"] = alarm.sounding
+            stall_until_silent(alarm, seen)
+        else:
+            original(arg)
+
+    monkeypatch.setattr(alarm, method, slow)
+    go(15, {})
+    assert seen == {"started": True, "silent": True}
 
 
 def test_disarmed_run_still_logs_visits_and_report_explains(live, tmp_path):
@@ -238,8 +285,10 @@ def test_walk_test_alarms_even_when_disarmed(live):
     cfg, alarm, go = live
     write_choice(cfg.arming.state_file, Choice(False, time.time(), "command"))
     before = cfg.arming.state_file.read_text()
-    go(30, {}, walk_test=True)
-    assert "trigger" in alarm.calls
+    seen = {}
+    # Long enough for a watcher to have silenced it, if one were running.
+    go(40, {39: lambda: (time.sleep(3 * arming.POLL_SECONDS), seen.update(on=alarm.sounding))}, walk_test=True)
+    assert "trigger" in alarm.calls and seen == {"on": True}
     assert cfg.arming.state_file.read_text() == before
 
 
@@ -296,3 +345,22 @@ def test_report_periods_across_crash_midnight_and_old_logs():
     assert ("- Armed: 00:00:00–06:00:00 (manual, command), 08:00:00–end of log (default), "
             "09:00:00–end of log (default)") in text
     assert "- Disarmed (no siren): 06:00:00–07:00:00 (manual, preview)" in text
+
+
+def test_report_when_the_siren_sounded_and_it_was_also_disarmed():
+    visit = lambda id_, alarm: {
+        "ts": "2026-12-15T10:00:00", "type": "visit_end", "visit": id_, "start": "2026-12-15T09:59:00",
+        "alarm": alarm, "alarm_area_while_disarmed": True}
+    text = render_day([visit("vA", True), visit("vB", False)], datetime(2026, 12, 15).date(), Path("."))
+    assert "while disarmed: **1** visits, so no siren was due at that time (vB)" in text
+    assert "the siren sounded for them, but only while armed (vA)" in text
+
+
+def test_report_cause_change_is_not_a_second_arming():
+    ev = lambda hm, **k: {"ts": f"2026-12-15T{hm}:00", "type": "arm_state", **k}
+    text = render_day([
+        ev("00:00", armed=False, cause="schedule", carried_over=True),
+        ev("15:00", armed=True, cause="manual", by="preview"),
+        ev("23:00", armed=True, cause="schedule", cause_only=True),
+    ], datetime(2026, 12, 15).date(), Path("."))
+    assert "- Armed: 15:00:00–end of log (manual, preview; schedule from 23:00:00)\n" in text

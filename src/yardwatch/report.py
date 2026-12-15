@@ -75,9 +75,11 @@ def _rel(path: str | None, base: Path) -> str:
 
 
 def arming_periods(events: list[dict]) -> list[tuple[bool, str, str]]:
-    """(armed, "start–end", why) for each stretch of a day, in order."""
+    """(armed, "start–end", why) for each stretch of a day, in order. If only the
+    cause changes, the stretch goes on: "manual, preview; schedule from 23:00:00"."""
     periods = []
     current = None  # (armed, start, why)
+    last_why = ""
 
     def close(end: str | None) -> None:
         if current:
@@ -85,11 +87,17 @@ def arming_periods(events: list[dict]) -> list[tuple[bool, str, str]]:
 
     for e in events:
         if e["type"] in ("run_start", "arm_state"):
-            # A new run without a stop before it: the last one crashed or was killed.
-            close(e["ts"] if e["type"] == "arm_state" else None)
             # Logs from before arming existed have no "armed": it was always armed.
+            armed = e.get("armed", True)
             why = ", ".join(x for x in (e.get("cause"), e.get("by")) if x) or "default"
-            current = (e.get("armed", True), e["ts"], why)
+            if e["type"] == "arm_state" and current and current[0] is armed:
+                if why != last_why:
+                    current = (armed, current[1], f"{current[2]}; {why} from {_t(e['ts'])}")
+            else:
+                # A new run without a stop before it: the last one crashed or was killed.
+                close(e["ts"] if e["type"] == "arm_state" else None)
+                current = (armed, e["ts"], why)
+            last_why = why
         elif e["type"] == "run_stop":
             close(e["ts"])
             current = None
@@ -141,10 +149,15 @@ def render_day(events: list[dict], day: date, base: Path) -> str:
         spans = [f"{span} ({why})" for a, span, why in arming if a is armed]
         if spans:
             lines.append(f"- {label}: {', '.join(spans)}")
-    unalarmed = [v["visit"] for v in visits if v.get("alarm_area_while_disarmed")]
+    disarmed = [v for v in visits if v.get("alarm_area_while_disarmed")]
+    unalarmed = [v["visit"] for v in disarmed if not v.get("alarm")]
+    both = [v["visit"] for v in disarmed if v.get("alarm")]
     if unalarmed:
         lines.append(f"- In an alarm area while disarmed: **{len(unalarmed)}** visits, so no siren was "
-                     f"due ({', '.join(unalarmed)})")
+                     f"due at that time ({', '.join(unalarmed)})")
+    if both:
+        lines.append(f"- In an alarm area both while armed and while disarmed: **{len(both)}** visits; the siren "
+                     f"sounded for them, but only while armed ({', '.join(both)})")
     lines.append("")
 
     # Alarms

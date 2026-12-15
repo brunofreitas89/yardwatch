@@ -207,9 +207,17 @@ def run(
                 log.info("siren stopped: disarmed (alarm lasted %.0fs)", machine.alarm_elapsed)
                 events.emit("alarm_end", when, duration_s=round(machine.alarm_elapsed, 1),
                             reason="disarmed")
-        elif when.date() != arm_day:
-            # Reports read one day's file, so each day starts by saying where it stands.
-            events.emit("arm_state", when, **new.fields(), carried_over=True)
+        else:
+            notes = {}
+            if (new.cause, new.by) != (arm.cause, arm.by):
+                # E.g. armed by hand, and now the schedule has taken over.
+                log.info("alarm is still %s", new.describe())
+                notes["cause_only"] = True
+            if when.date() != arm_day:
+                # Reports read one day's file, so each day starts by saying where it stands.
+                notes["carried_over"] = True
+            if notes:
+                events.emit("arm_state", when, **new.fields(), **notes)
         arm, arm_day = new, when.date()
 
     meter = _FpsMeter(cfg.logging.fps_log_interval_seconds)
@@ -221,7 +229,7 @@ def run(
     last_disarmed_log = -1e9
     last_arm_key = -1e9
     if source.is_live:
-        arming.watch(on_disarm=alarm.stop)
+        arming.watch(silence=alarm.stop)
     try:
         for frame in source.frames(stop):
             ts = frame.timestamp
