@@ -7,6 +7,8 @@
 
 Left click  add point          u / right click  undo last point
 r           reset              s                save to config.yaml + reference image
+f           find floor surfaces and click the ones to watch
+e           adjust: move, add and delete corners, cut parts away
 q / Esc     quit without saving
 
 Other areas are shown faintly for reference.
@@ -15,19 +17,26 @@ Other areas are shown faintly for reference.
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
+import threading
 from pathlib import Path
 
 import cv2
 import numpy as np
 
+from .area_editor import ADJUST, CUT, DRAW, KEEP, PICK, AreaEditor, draw_surfaces
+from .area_editor import HELP as HELP_BY_MODE
 from .config import delete_area, load_config, save_area
+from .floor_finder import MODEL_MB, MODEL_NAME, DownloadError, FloorScan, find_floor
 from .source import grab_single_frame, parse_source
 from .zone import to_normalized, to_pixels
 
+log = logging.getLogger(__name__)
+
 WINDOW = "yardwatch zone setup"
 MAX_DISPLAY_WIDTH = 1280
-HELP = "L-click: add | U/R-click: undo | R: reset | S: save | Q/Esc: quit"
+HELP = HELP_BY_MODE[DRAW]
 
 
 def draw_others(img: np.ndarray, others: list[tuple[str, bool, np.ndarray]]) -> np.ndarray:
@@ -40,7 +49,20 @@ def draw_others(img: np.ndarray, others: list[tuple[str, bool, np.ndarray]]) -> 
     return img
 
 
-def draw(frame: np.ndarray, points: list[tuple[int, int]], message: str = "") -> np.ndarray:
+def wrap(text: str, width: int, sep: str) -> list[str]:
+    """Split a text line at `sep` so each row fits the window."""
+    rows: list[str] = []
+    for part in text.split(sep):
+        longer = rows[-1] + sep + part if rows else part
+        if rows and cv2.getTextSize(longer, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)[0][0] <= width:
+            rows[-1] = longer
+        else:
+            rows.append(part)
+    return rows
+
+
+def draw(frame: np.ndarray, points: list[tuple[int, int]], message: str = "", help_text: str = HELP,
+         numbered: bool = True) -> np.ndarray:
     img = frame.copy()
     if len(points) >= 3:
         overlay = img.copy()
@@ -50,8 +72,12 @@ def draw(frame: np.ndarray, points: list[tuple[int, int]], message: str = "") ->
         cv2.polylines(img, [np.array(points, np.int32)], len(points) >= 3, (0, 200, 255), 2, cv2.LINE_AA)
     for i, (x, y) in enumerate(points):
         cv2.circle(img, (x, y), 6, (0, 0, 255), -1, cv2.LINE_AA)
+        if not numbered:
+            continue
         cv2.putText(img, str(i + 1), (x + 8, y - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2, cv2.LINE_AA)
-    for row, text in enumerate([HELP, message] if message else [HELP]):
+    for row, text in enumerate(
+            wrap(help_text, img.shape[1] - 18, " | ") + wrap(message, img.shape[1] - 18, " ") if message
+            else wrap(help_text, img.shape[1] - 18, " | ")):
         y = 28 + row * 28
         (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
         cv2.rectangle(img, (4, y - th - 8), (tw + 14, y + 8), (0, 0, 0), -1)
@@ -122,6 +148,73 @@ def save_reference(config_path: Path, frame: np.ndarray, reference: Path) -> Non
     cv2.imwrite(str(reference), ref)
 
 
+def render(base: np.ndarray, editor: AreaEditor) -> np.ndarray:
+    """The editor's current picture."""
+    points = editor.to_display(editor.points)
+    if editor.mode == PICK:
+        return draw(draw_surfaces(base, editor), [], editor.message, editor.help)
+    if editor.mode in (CUT, KEEP):
+        img = base.copy()
+        if len(points) >= 3:
+            overlay = img.copy()
+            cv2.fillPoly(overlay, [np.array(points, np.int32)], (0, 200, 255))
+            img = cv2.addWeighted(overlay, 0.25, img, 0.75, 0)
+            cv2.polylines(img, [np.array(points, np.int32)], True, (0, 200, 255), 2, cv2.LINE_AA)
+        tool = editor.to_display(editor.tool_points)
+        color = (60, 60, 255) if editor.mode == CUT else (80, 220, 80)
+        if len(tool) >= 2:
+            cv2.polylines(img, [np.array(tool, np.int32)], len(tool) >= 3, color, 2, cv2.LINE_AA)
+        for pt in tool:
+            cv2.circle(img, pt, 5, color, -1, cv2.LINE_AA)
+        return draw(img, [], editor.message, editor.help)
+    return draw(base, points, editor.message, editor.help, numbered=editor.mode != ADJUST)
+
+
+def _scan_floor(base: np.ndarray, frame: np.ndarray, editor: AreaEditor, config_path: Path,
+                device: str) -> None:
+    """Find the floor on a worker thread while the window shows a wait message.
+
+    Any failure ends up as a message: drawing by hand always stays available.
+    """
+    folder = config_path.resolve().parent / "models"
+    wait = "Finding the floor, a few seconds..."
+    if not (folder / MODEL_NAME).exists():
+        wait = f"Downloading the floor model ({MODEL_MB} MB, first time only), then finding the floor..."
+    abandoned = threading.Event()
+    done: dict[str, FloorScan | Exception] = {}
+
+    def work() -> None:
+        try:
+            done["scan"] = find_floor(frame, folder, device, abandoned.is_set)
+        except Exception as e:
+            if abandoned.is_set():
+                return
+            log.warning("floor detection failed: %s", e, exc_info=log.isEnabledFor(logging.DEBUG))
+            done["error"] = e
+
+    # A daemon, so a download that hangs can be abandoned with Esc.
+    worker = threading.Thread(target=work, name="floor-model", daemon=True)
+    worker.start()
+    while worker.is_alive():
+        cv2.imshow(WINDOW, draw(base, editor.to_display(editor.points), wait, "Esc: cancel",
+                                numbered=editor.mode == DRAW))
+        if cv2.waitKey(50) & 0xFF in (ord("q"), 27):
+            abandoned.set()
+            editor.message = "Cancelled - click the corners yourself, or press F to try again"
+            return
+        if cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+            abandoned.set()
+            return
+        worker.join(0.02)
+    if "scan" in done:
+        editor.show_surfaces(done["scan"])
+    else:
+        why = ("the model didn't download - is the internet on?" if isinstance(done.get("error"), DownloadError)
+               else "details in the terminal")
+        editor.message = f"Couldn't find the floor ({why}) - click the corners yourself"
+        print(f"Floor detection failed: {done.get('error')}", file=sys.stderr)
+
+
 def edit_area(
     config_path: Path,
     frame: np.ndarray,
@@ -157,40 +250,41 @@ def edit_area(
     else:
         message = f"Editing '{name}' ({kind})" + (" - loaded from config" if existing else " - new")
 
-    def on_mouse(event, x, y, _flags, _param):
-        if event == cv2.EVENT_LBUTTONDOWN:
-            points.append((min(int(round(x / scale)), w - 1), min(int(round(y / scale)), h - 1)))
-        elif event == cv2.EVENT_RBUTTONDOWN and points:
-            points.pop()
+    title = f"Editing '{name}' ({kind})"
+    editor = AreaEditor((w, h), scale, points, title, message)
 
+    def on_mouse(event, x, y, flags, _param):
+        if not scanning:
+            editor.mouse(event, x, y, flags)
+
+    scanning = False
     cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)
     cv2.setMouseCallback(WINDOW, on_mouse)
     saved = False
 
     while True:
-        shown = [(int(x * scale), int(y * scale)) for x, y in points]
-        cv2.imshow(WINDOW, draw(display_base, shown, message))
-        key = cv2.waitKey(30) & 0xFF
-        if key in (ord("q"), 27):
+        cv2.imshow(WINDOW, render(display_base, editor))
+        action = editor.key(cv2.waitKey(30) & 0xFF)
+        if action == "quit":
             break
-        if key == ord("u") and points:
-            points.pop()
-        elif key == ord("r"):
-            points.clear()
-            message = f"Editing '{name}' ({kind}) - reset"
-        elif key == ord("s"):
+        if action == "find":
+            scanning = True  # clicks made while waiting would land on a hidden step
+            # The clean picture, without the other areas' outlines drawn on it.
+            _scan_floor(display_base, _fit(frame)[0], editor, config_path, cfg.model.device)
+            scanning = False
+        elif action == "save":
             if len(points) < 3:
-                message = "Need at least 3 points to save"
+                editor.message = "Need at least 3 points to save"
                 continue
             try:
                 save_area(config_path, name, to_normalized(points, (w, h)), alarm=alarm)
             except Exception as e:
-                message = f"Not saved: {e}"[:120]
+                editor.message = f"Not saved: {e}"[:120]
                 continue
             save_reference(config_path, frame, reference)
-            message = f"Saved '{name}' ({len(points)} points) to {config_path.name} and {reference.name}"
+            editor.message = f"Saved '{name}' ({len(points)} points) to {config_path.name} and {reference.name}"
             saved = True
-            print(message)
+            print(editor.message)
             if start_empty:
                 break
         if cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:

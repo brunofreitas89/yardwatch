@@ -4,7 +4,8 @@ The camera is shown live with the saved areas drawn on top, so you can see
 whether it has moved and nudge it back into place. Then:
 
     Enter / Space / K   keep the areas and start watching
-    E                   draw a new alarm area (old outline shown for reference)
+    E                   draw a new alarm area (old outline shown for reference);
+                        F in the editor finds the floor for you
     1-9                 draw a new version of area N from the list
     Q / Esc             quit without watching
 """
