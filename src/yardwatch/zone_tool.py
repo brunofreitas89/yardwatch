@@ -28,7 +28,7 @@ import numpy as np
 from .area_editor import ADJUST, CUT, DRAW, KEEP, PICK, AreaEditor, draw_surfaces
 from .area_editor import HELP as HELP_BY_MODE
 from .config import delete_area, load_config, save_area
-from .floor import MODEL_MB, MODEL_NAME, FloorScan, find_floor
+from .floor import MODEL_MB, MODEL_NAME, DownloadError, FloorScan, find_floor
 from .source import grab_single_frame, parse_source
 from .zone import to_normalized, to_pixels
 
@@ -209,7 +209,9 @@ def _scan_floor(base: np.ndarray, frame: np.ndarray, editor: AreaEditor, config_
     if "scan" in done:
         editor.show_surfaces(done["scan"])
     else:
-        editor.message = "Couldn't find the floor (is the internet on?) - click the corners yourself"
+        why = ("the model didn't download - is the internet on?" if isinstance(done.get("error"), DownloadError)
+               else "details in the terminal")
+        editor.message = f"Couldn't find the floor ({why}) - click the corners yourself"
         print(f"Floor detection failed: {done.get('error')}", file=sys.stderr)
 
 
@@ -251,9 +253,9 @@ def edit_area(
     title = f"Editing '{name}' ({kind})"
     editor = AreaEditor((w, h), scale, points, title, message)
 
-    def on_mouse(event, x, y, _flags, _param):
+    def on_mouse(event, x, y, flags, _param):
         if not scanning:
-            editor.mouse(event, x, y)
+            editor.mouse(event, x, y, flags)
 
     scanning = False
     cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)

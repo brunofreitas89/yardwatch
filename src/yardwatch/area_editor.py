@@ -54,6 +54,7 @@ class AreaEditor:
         self._before_pick = DRAW
         self._history: list[list[Point]] = []
         self._dragging: int | None = None
+        self._moved = False     # whether the drag has changed anything yet
 
     @property
     def help(self) -> str:
@@ -63,28 +64,47 @@ class AreaEditor:
         return (max(0, min(int(round(x / self.scale)), self.w - 1)),
                 max(0, min(int(round(y / self.scale)), self.h - 1)))
 
+    def _to_edge(self, point: Point, radius: float) -> Point:
+        """Snap a point within `radius` frame pixels of the frame's edge onto it."""
+        def snap(v: int, last: int) -> int:
+            return 0 if v <= radius else last if v >= last - radius else v
+
+        return snap(point[0], self.w - 1), snap(point[1], self.h - 1)
+
     def _remember(self) -> None:
         self._history.append(list(self.points))
 
     # --- mouse ---------------------------------------------------------------
-    def mouse(self, event: int, x: int, y: int) -> None:
+    def mouse(self, event: int, x: int, y: int, flags: int = 0) -> None:
         left, right = event == cv2.EVENT_LBUTTONDOWN, event == cv2.EVENT_RBUTTONDOWN
         if self.mode == ADJUST:
-            self._mouse_adjust(event, x, y)
+            self._mouse_adjust(event, x, y, flags)
         elif self.mode == PICK:
             if left:
                 self._toggle_surface(x, y)
         else:
             target = self.points if self.mode == DRAW else self.tool_points
             if left:
-                target.append(self._to_frame(x, y))
+                point = self._to_frame(x, y)
+                if self.mode != DRAW:
+                    # Clicks outside the picture never arrive, so "up to the edge" ends just inside it.
+                    point = self._to_edge(point, GRAB_RADIUS / self.scale)
+                target.append(point)
             elif right and target:
                 target.pop()
 
-    def _mouse_adjust(self, event: int, x: int, y: int) -> None:
+    def _mouse_adjust(self, event: int, x: int, y: int, flags: int) -> None:
         at, radius = (x / self.scale, y / self.scale), GRAB_RADIUS / self.scale
         if event == cv2.EVENT_MOUSEMOVE and self._dragging is not None:
-            self.points[self._dragging] = self._to_frame(x, y)
+            if not flags & cv2.EVENT_FLAG_LBUTTON:
+                self._dragging = None  # released outside the picture, where no event is sent
+                return
+            to = self._to_frame(x, y)
+            if to != self.points[self._dragging]:
+                if not self._moved:  # so a click that moves nothing doesn't use up an undo
+                    self._remember()
+                    self._moved = True
+                self.points[self._dragging] = to
         elif event == cv2.EVENT_LBUTTONUP:
             self._dragging = None
         elif event == cv2.EVENT_LBUTTONDOWN:
@@ -97,8 +117,9 @@ class AreaEditor:
                 self._remember()
                 self.points.insert(edge, self._to_frame(x, y))
                 corner = edge
+                self._moved = True  # adding and then dragging it is one undo step
             else:
-                self._remember()
+                self._moved = False
             self._dragging = corner
         elif event == cv2.EVENT_RBUTTONDOWN:
             corner = corner_at(self.points, at, radius)
@@ -174,7 +195,8 @@ class AreaEditor:
         if len(self.tool_points) < 3:
             self.message = "Click at least 3 points around the part first"
             return
-        new, self.message = combine(self.points, self.tool_points, (self.h, self.w), self.mode == KEEP)
+        new, self.message = combine(self.points, self.tool_points, (self.h, self.w), self.mode == KEEP,
+                                    sliver=round(GRAB_RADIUS / self.scale))
         if new != self.points:
             self._remember()
             self.points[:] = new
@@ -208,23 +230,34 @@ class AreaEditor:
             [self.scan.surfaces[i].mask for i in self.chosen], self.scan.objects)
         if self.outline is None:
             self.message = "Nothing chosen" if not self.chosen else "Too small to outline - choose more"
-        elif self.outline.has_left_out:
-            self.message = ("Those don't touch, so only the outlined part is used. "
-                            "Draw the rest as a second area (yardwatch-zone --area NAME)")
+        elif self.outline.missing:
+            self.message = (f"NOT all included: {self._missing_names()}. Only the yellow outline is used; "
+                            "draw the rest as a second area (yardwatch-zone --area NAME)")
         else:
             self.message = (f"{len(self.outline.points)} corners, {self.outline.overlap:.0%} match. "
                             "Enter to use it, then trim")
+
+    def missing(self) -> list[int]:
+        """Chosen surfaces that the outline leaves out, at least in large part."""
+        return [self.chosen[i] for i in self.outline.missing] if self.outline else []
+
+    def _missing_names(self) -> str:
+        assert self.scan is not None and self.outline is not None
+        return ", ".join(f"{self.scan.surfaces[self.chosen[i]].label} ({self.outline.shares[i]:.0%} inside)"
+                         for i in self.outline.missing)
 
     def _use_surfaces(self) -> None:
         if self.outline is None:
             self.message = "Click at least one surface first"
             return
         before = list(self.points)
-        left_out = self.outline.has_left_out
-        self.points[:] = [self._to_frame(x, y) for x, y in self.outline.points]
+        left_out = self._missing_names()
+        # The last display pixel covers several frame pixels: go all the way to the edge.
+        self.points[:] = [self._to_edge(self._to_frame(x, y), 1 / self.scale) if self.scale < 1
+                          else self._to_frame(x, y) for x, y in self.outline.points]
         self._clear_scan()
         self._start_adjust(f"{self.title} - trim it to what you want watched, then S to save"
-                           + (" (separate parts left out)" if left_out else ""))
+                           + (f". NOT all included: {left_out}" if left_out else ""))
         self._history.append(before)
 
     # --- drawing -------------------------------------------------------------
@@ -251,11 +284,13 @@ def draw_surfaces(img: np.ndarray, editor: AreaEditor) -> np.ndarray:
         cv2.drawContours(out, edges, -1, SURFACE_COLORS[i % len(SURFACE_COLORS)], 1, cv2.LINE_AA)
     if editor.outline:
         cv2.polylines(out, [np.array(editor.outline.points, np.int32)], True, (0, 200, 255), 2, cv2.LINE_AA)
+    missing = editor.missing()
     for i, s in enumerate(scan.surfaces):
         # The widest spot of the surface, so the name sits on it even if it's L-shaped.
         dist = cv2.distanceTransform(np.pad(s.mask, 1).astype(np.uint8), cv2.DIST_L2, 3)
         y, x = np.unravel_index(int(dist.argmax()), dist.shape)
-        text = ("[x] " if i in editor.chosen else "") + s.label
+        mark = "[NOT IN] " if i in missing else "[x] " if i in editor.chosen else ""
+        text = mark + s.label
         (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
         x = max(2, min(int(x) - tw // 2, img.shape[1] - tw - 4))
         cv2.rectangle(out, (x - 4, int(y) - th - 4), (x + tw + 4, int(y) + 6), (0, 0, 0), -1)

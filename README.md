@@ -145,9 +145,12 @@ Good to know:
   included: feet that seem to be "on the roof" belong to someone further away.
   Flower beds and ponds completely surrounded by floor are included as well,
   because an area can't have holes. To leave one out, cut from the edge to it.
+- **Cutting up to the edge:** a click close to the edge of the picture counts as
+  on the edge, and a very thin strip left beside a cut is removed with it.
 - **Surfaces that don't touch:** small gaps are joined. If the gap is bigger,
-  only the largest piece is used and the editor says so. Draw the other piece as
-  a second area (`--area side --alarm`).
+  only the largest piece is used. The editor names any surface you chose that
+  isn't (fully) inside the outline and marks it "[NOT IN]". Draw that one as a
+  second area (`--area side --alarm`).
 - **Use daylight.** It looks at one picture, so a dark or blurred one gives poor
   results.
 - The first use downloads a 36 MB model to `models/`. If that fails or no floor

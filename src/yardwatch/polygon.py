@@ -13,12 +13,14 @@ their feet (bottom centre of their box) are inside. That drives the choices:
   stands. Its upper part is left out, because feet seen "there" belong to
   someone further away, hidden behind it.
 - Surfaces a small gap apart are joined. Ones further apart are not, since that
-  would watch ground nobody chose; the largest piece is kept and the caller is
-  told about the rest.
+  would watch ground nobody chose; the largest piece is kept.
+- Whatever the reason a chosen surface is missing, `Outline.shares` shows it, so
+  the editor never claims to watch ground that it doesn't.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import cv2
@@ -29,18 +31,20 @@ Point = tuple[int, int]
 MAX_POINTS = 24         # more than this is tedious to adjust by hand
 TARGET_OVERLAP = 0.95   # stop dropping corners below this overlap with the mask
 MAX_GAP = 0.03          # surfaces closer than this (fraction of width) are joined
-CRUMB = 0.03            # pieces under this fraction of the chosen floor are dropped quietly
+MIN_SHARE = 0.75        # a chosen surface with less than this inside the outline is reported
+SLIVER = 12             # a strip thinner than this (pixels) left beside a cut goes with the cut
 
 
 @dataclass
 class Outline:
     points: list[Point]
-    overlap: float              # intersection over union with the mask it was made from
-    left_out: np.ndarray        # chosen floor that is too far away to be in this outline
+    overlap: float              # intersection over union with the chosen floor, holes filled
+    shares: list[float]         # per chosen surface, how much of it is inside the outline
 
     @property
-    def has_left_out(self) -> bool:
-        return bool(self.left_out.any())
+    def missing(self) -> list[int]:
+        """Positions of chosen surfaces that are not, or only partly, in the outline."""
+        return [i for i, share in enumerate(self.shares) if share < MIN_SHARE]
 
 
 def polygon_mask(points, shape: tuple[int, int]) -> np.ndarray:
@@ -60,6 +64,11 @@ def components(mask: np.ndarray) -> list[np.ndarray]:
     n, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=4)
     order = sorted(range(1, n), key=lambda i: -stats[i, cv2.CC_STAT_AREA])
     return [labels == i for i in order]
+
+
+def share_inside(part: np.ndarray, area: np.ndarray) -> float:
+    total = np.count_nonzero(part)
+    return np.count_nonzero(part & area) / total if total else 0.0
 
 
 def fill_holes(mask: np.ndarray) -> np.ndarray:
@@ -96,11 +105,8 @@ def _smooth(mask: np.ndarray) -> np.ndarray:
     return (opened if opened.sum() >= 0.9 * m.sum() else m).astype(bool)
 
 
-def _join_near(mask: np.ndarray, max_gap: float) -> tuple[np.ndarray, np.ndarray]:
-    """Grow the largest piece with strips to pieces within max_gap pixels.
-
-    Returns (joined piece, pieces left out).
-    """
+def _join_near(mask: np.ndarray, max_gap: float) -> np.ndarray:
+    """The largest piece, grown with strips to pieces within max_gap pixels."""
     main, *rest = components(mask)
     joined = True
     while joined and rest:
@@ -121,11 +127,7 @@ def _join_near(mask: np.ndarray, max_gap: float) -> tuple[np.ndarray, np.ndarray
             del rest[i]
             joined = True
             break
-    left = np.zeros(mask.shape, bool)
-    for piece in rest:
-        if piece.sum() >= CRUMB * mask.sum():  # not worth telling the user about less
-            left |= piece
-    return main, left
+    return main
 
 
 def _crosses_itself(pts: np.ndarray) -> bool:
@@ -145,9 +147,12 @@ def _crosses_itself(pts: np.ndarray) -> bool:
     return False
 
 
-def simplify(mask: np.ndarray, max_points: int = MAX_POINTS,
-             target: float = TARGET_OVERLAP) -> tuple[list[Point], float]:
+def simplify(mask: np.ndarray, max_points: int = MAX_POINTS, target: float = TARGET_OVERLAP,
+             parts: Sequence[np.ndarray] = ()) -> tuple[list[Point], float]:
     """The fewest corners that still overlap a one-piece mask by `target`.
+
+    Each of `parts` must keep MIN_SHARE inside as well: a narrow path beside a
+    big lawn hardly changes the overlap, but the user chose it.
 
     If that can't be had within max_points, the closest outline that fits the
     limit. Same Douglas-Peucker step as supervision's approximate_polygon, but
@@ -158,6 +163,7 @@ def simplify(mask: np.ndarray, max_points: int = MAX_POINTS,
         return [], 0.0
     contour = max(contours, key=cv2.contourArea)
     best: tuple[list[Point], float] = ([], 0.0)
+    best_rank = (0.0, 0.0)
     good: tuple[list[Point], float] | None = None
     eps, limit = 1.0, max(mask.shape) / 8
     while eps < limit:
@@ -167,12 +173,14 @@ def simplify(mask: np.ndarray, max_points: int = MAX_POINTS,
             break
         if len(pts) > max_points or _crosses_itself(pts):
             continue
-        score = overlap(polygon_mask(pts, mask.shape), mask)
+        area = polygon_mask(pts, mask.shape)
+        score = overlap(area, mask)
+        worst = min([MIN_SHARE, *(share_inside(p, area) for p in parts)])
         found = ([(int(x), int(y)) for x, y in pts], score)
-        if score >= target and (good is None or len(pts) < len(good[0])):
+        if score >= target and worst >= MIN_SHARE and (good is None or len(pts) < len(good[0])):
             good = found
-        if score > best[1]:
-            best = found
+        if (worst, score) > best_rank:
+            best, best_rank = found, (worst, score)
     if good or best[0]:
         return good or best
     # Too jagged for any outline within the limit: wrap it, and let the user trim.
@@ -190,27 +198,58 @@ def outline_from_masks(masks: list[np.ndarray], objects: np.ndarray | None = Non
     """One editable outline around the chosen surfaces, or None if there's nothing to outline."""
     if not masks:
         return None
-    union = np.logical_or.reduce(masks)
+    chosen = np.logical_or.reduce(masks)
     if objects is not None:
-        union = fill_under_objects(union, objects & ~union)
-    union = _smooth(union)
+        chosen = fill_under_objects(chosen, objects & ~chosen)
+    union = _smooth(chosen)
+    for m in masks:
+        if share_inside(m, union) < 0.9:  # smoothed away, but the user clicked it
+            union |= m
     if not union.any():
         return None
-    main, left = _join_near(union, MAX_GAP * union.shape[1])
-    main = fill_holes(main)
-    points, score = simplify(main)
-    return Outline(points, score, left & ~main) if len(points) >= 3 else None
+    main = fill_holes(_join_near(union, MAX_GAP * union.shape[1]))
+    # Surfaces out of reach of the main piece can't be asked for.
+    parts = [m for m in masks if share_inside(m, main) >= MIN_SHARE]
+    points, _ = simplify(main, parts=parts)
+    if len(points) < 3:
+        return None
+    area = polygon_mask(points, chosen.shape)
+    # Measured against what was clicked, not the cleaned-up mask, so nothing dropped is hidden.
+    return Outline(points, overlap(area, fill_holes(chosen)), [share_inside(m, area) for m in masks])
+
+
+def _slivers(result: np.ndarray, area: np.ndarray, tool: np.ndarray, width: int) -> np.ndarray:
+    """Strips of `result` thinner than `width`, squeezed between the cut and the area's old edge."""
+    def padded(mask: np.ndarray) -> np.ndarray:  # beyond the picture counts as outside
+        return cv2.copyMakeBorder(mask.astype(np.uint8), width, width, width, width, cv2.BORDER_CONSTANT, value=0)
+
+    inner = (slice(width, -width), slice(width, -width))
+    wide = cv2.morphologyEx(padded(result), cv2.MORPH_OPEN, np.ones((width, width), np.uint8))[inner] > 0
+    to_outside = cv2.distanceTransform(padded(area), cv2.DIST_L2, 5)[inner]
+    to_cut = cv2.distanceTransform((~tool).astype(np.uint8), cv2.DIST_L2, 5)
+    thin = result & ~wide & (to_outside + to_cut <= width + 1)
+    out = np.zeros(result.shape, bool)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(thin.astype(np.uint8), connectivity=8)
+    for i in range(1, n):
+        # Where the cut crosses the edge there's always a thin tip; only strips are long.
+        if max(stats[i, cv2.CC_STAT_WIDTH], stats[i, cv2.CC_STAT_HEIGHT]) > 3 * width:
+            out |= labels == i
+    return out
 
 
 def combine(points: list[Point], shape_points: list[Point], shape: tuple[int, int],
-            keep: bool) -> tuple[list[Point], str]:
+            keep: bool, sliver: int = SLIVER) -> tuple[list[Point], str]:
     """Cut `shape_points` out of the outline, or (keep=True) keep only what's inside it.
 
+    A cut that stops just short of the area's edge means "up to the edge", so a
+    strip thinner than `sliver` left there goes too: feet on it would count.
     Returns (new points, note for the user). The points come back unchanged,
     with the reason, if the result can't be one polygon without holes.
     """
     area, tool = polygon_mask(points, shape), polygon_mask(shape_points, shape)
     result = area & tool if keep else area & ~tool
+    if not keep and not np.array_equal(result, area):
+        result &= ~_slivers(result, area, tool, max(3, sliver))
     if not result.any():
         return points, "That would remove the whole area - nothing changed"
     if np.array_equal(result, area):
@@ -224,7 +263,11 @@ def combine(points: list[Point], shape_points: list[Point], shape: tuple[int, in
     contours, _ = cv2.findContours(main.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     contour = max(contours, key=cv2.contourArea)
     # About a pixel and a half: enough to undo the pixel staircase, not to move corners.
-    new = cv2.approxPolyDP(contour, 1.5, True).reshape(-1, 2)
+    # A finer step if that makes a narrow spot cross itself.
+    for eps in (1.5, 1.0, 0.5, 0.0):
+        new = cv2.approxPolyDP(contour, eps, True).reshape(-1, 2)
+        if not _crosses_itself(new):
+            break
     if len(new) < 3:
         return points, "Too little would be left - nothing changed"
     note = "Kept only that part" if keep else "Cut away"

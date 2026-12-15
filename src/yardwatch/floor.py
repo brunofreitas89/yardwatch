@@ -14,6 +14,7 @@ around them and the names shown are only hints.
 from __future__ import annotations
 
 import gc
+import hashlib
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -118,16 +119,35 @@ def surfaces_from_classes(class_map: np.ndarray, names: dict[int, str]) -> Floor
     return FloorScan(surfaces, objects)
 
 
+class DownloadError(RuntimeError):
+    """The model file couldn't be fetched, or wasn't the published one."""
+
+
+def _sha256(path: Path) -> str:
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
 def ensure_weights(folder: Path) -> Path:
-    """Path to the model file, downloading and checking it the first time."""
+    """Path to the model file, downloading it the first time.
+
+    A file that's already there is checked too (about 20 ms), so a damaged one
+    is replaced instead of failing every time.
+    """
     path = Path(folder) / MODEL_NAME
+    if path.exists() and _sha256(path) != MODEL_SHA256:
+        log.warning("%s is damaged; downloading it again", path)
+        path.unlink()
     if not path.exists():
         from torch.hub import download_url_to_file
 
         path.parent.mkdir(parents=True, exist_ok=True)
         log.info("downloading %s (%d MB)", MODEL_NAME, MODEL_MB)
         # Writes to a temporary file and moves it into place only if the hash matches.
-        download_url_to_file(MODEL_URL, str(path), hash_prefix=MODEL_SHA256, progress=False)
+        try:
+            download_url_to_file(MODEL_URL, str(path), hash_prefix=MODEL_SHA256, progress=False)
+        except Exception as e:
+            raise DownloadError(f"could not download {MODEL_NAME}: {e}") from e
     return path
 
 
