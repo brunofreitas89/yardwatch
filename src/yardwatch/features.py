@@ -1,6 +1,6 @@
 """What recognition compares: a vector for how somebody looks (clothes, build),
 and one for their face. Model files are downloaded once, checked, and then used
-offline through OpenCV.
+offline.
 
 | File | Job | Licence of the weights |
 |---|---|---|
@@ -9,10 +9,12 @@ offline through OpenCV.
 | face_recognition_sface_2021dec.onnx | compares faces | Apache-2.0 (OpenCV Zoo) |
 
 The appearance model is an OSNet (Zhou et al., the network behind torchreid and
-boxmot), published as part of person-reidentification-retail-0277. It recognised
-more people in our measurements than ultralytics' yolo26n-reid.onnx; see the
-README. OpenCV can't run it, hence onnxruntime. Its documentation asks for BGR
-pictures, but that is the OpenVINO version of it: this file wants RGB.
+boxmot), published as part of person-reidentification-retail-0277. On 18
+people of MEVID, same camera, at 1 false match in 1000 pairs, it recognised 90%
+of the pairs; ultralytics' yolo26n-reid.onnx (AGPL-3.0, trained on the
+research-only MSMT17) 67%. OpenCV can't run it, hence onnxruntime. Its
+documentation asks for BGR pictures, but that is for the OpenVINO version of it:
+this file wants RGB.
 """
 
 from __future__ import annotations

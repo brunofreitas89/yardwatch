@@ -558,7 +558,47 @@ of the visits. If they come back, they get a new number.
 
 ### How accurate is it?
 
-Being measured.
+Measured on [MEVID](https://github.com/Kitware/MEVID) (Kitware, CC BY 4.0): pictures from
+fixed surveillance cameras in daylight, indoors and outdoors, of people taking part
+in a staged recording. The thresholds were chosen on 29 people (721 visits, 4,943 pictures).
+The figures below are from 36 **other** people (674 visits, 4,939 pictures), each
+compared with one earlier visit of 20 known people, by clothes and build alone:
+
+| Who comes | Same person | Possibly | New person | Wrong person |
+|---|---|---|---|---|
+| Somebody new | - | 6.4% | 93.0% | **0.6%** |
+| Back in the same clothes, same camera | 51% | 28% | 19% | 0.7% |
+| Back in the same clothes, seen by another camera | 12% | 35% | 49% | 0.8% |
+
+(The rows don't add up to 100% where "possibly" pointed to the wrong person.)
+
+So expect about 1 in 170 strangers to be taken for somebody known; with only 36
+people, the real figure could be anywhere from 0.2% to 1.2%. About half of the
+returns are missed or only "possibly", and far more if the person is seen from a
+different side. **Counts per person are therefore a minimum**, and "not recognised"
+doesn't mean "wasn't here". Every wrong match also makes the next one likelier, so
+correct them.
+
+- **Other clothes:** 0.4% of pairs in different clothes scored as the same person.
+  Without faces, yardwatch does not recognise people who changed.
+- **Small people:** 100 pixels tall is the minimum. 2 in 5 MEVID visits had too few
+  good pictures and were left out; in yardwatch those read "no clear picture".
+- **Night is not measured on real pictures.** With daylight pictures darkened and
+  made noisy, different people were taken for each other about 35 times as often.
+  That is why dark and black-and-white pictures only ever give "possibly". The
+  brightness check caught 85% of the darkened pictures, so some wrong matches at
+  night must be expected.
+- **Two people in one visit:** found in 94% of visits put together from two people.
+  4% of normal visits were wrongly marked.
+- **Faces:** on the same project's front-facing photos, shrunk until the person was
+  500 pixels tall, 82% of the pairs of one person on two days matched, and 0.03% of
+  pairs of different people (100 people who weren't used to choose the threshold).
+  These are posed photos in good light. A yard camera will do worse.
+- **Height** was only tested on simulated cameras: within 9 cm for somebody of 1.80 m.
+
+Your camera differs: one place, its own angle, people walking rather than sitting,
+rain, hoods, uniforms. Delivery drivers in the same uniform can well be taken for
+one person. Look through `yardwatch-people` now and then in the first weeks.
 
 ### Turning it off, and privacy
 

@@ -19,9 +19,11 @@ from .height import Height, differ
 
 SAME, POSSIBLE, NEW = "same", "possible", "new"
 
-# Appearance scores (cosine, 1 = identical).
-BODY_SAME = 0.60
-BODY_POSSIBLE = 0.45
+# Appearance scores (cosine, 1 = identical), chosen on 29 people of MEVID. At 0.65, 0.7% of
+# strangers were taken for one of 20 known people; at 0.60 it was 0.9%, at 0.55 2.4%, at
+# 0.70 0.3% but with fewer than half of the returning people recognised.
+BODY_SAME = 0.65
+BODY_POSSIBLE = 0.50
 MARGIN = 0.05  # the next best person has to be at least this much less alike
 SAME_CLOTHES_HOURS = 12.0  # after this, clothes may have changed: at most "possible"
 # Face scores (cosine).
@@ -29,7 +31,7 @@ FACE_SAME = 0.50
 FACE_POSSIBLE = 0.36  # what OpenCV recommends as "same"; too loose with many people
 FACE_DIFFERENT = 0.15  # two clear faces less alike than this are two people
 # A visit whose beginning and end look less alike than this may be two people.
-SWAP = 0.35
+SWAP = 0.30
 
 
 @dataclass(frozen=True)
