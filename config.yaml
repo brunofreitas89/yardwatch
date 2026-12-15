@@ -1,0 +1,125 @@
+# yardwatch configuration. Relative paths are relative to this file.
+
+# Video source: a camera index (0 = first camera), an rtsp:// URL,
+# or a path to a video file (for testing).
+source: 0
+
+# Open a preview window by default (same as passing --show).
+show_preview: false
+
+capture:
+  # Requested camera resolution (local cameras only). YOLO resizes to imgsz
+  # anyway, so 1280x720 is plenty; use 1920x1080 for sharper snapshots.
+  width: 1280
+  height: 720
+  # RTSP settings (ignored for local cameras and files).
+  rtsp_transport: tcp
+  open_timeout_seconds: 10
+  read_timeout_seconds: 10
+  reconnect_initial_backoff_seconds: 1
+  reconnect_max_backoff_seconds: 30
+
+model:
+  # Downloaded automatically on first run.
+  path: models/yolo26n.pt
+  confidence: 0.45
+  imgsz: 640
+  device: auto            # auto (MPS if available, else CPU) | mps | cpu
+  inference_every_n_frames: 3
+
+areas:
+  # Named areas, drawn with: uv run yardwatch-zone --area NAME
+  # alarm: true  -> a person standing here sounds the alarm
+  # alarm: false -> only logged (shows up in the person's path in the reports)
+  # Points are normalized 0..1 (x, y). If areas overlap, the first one listed wins
+  # for the path log, so list small areas (porch) before big ones (yard).
+  - name: yard
+    alarm: true
+    points:
+      - [0.8749, 0.235]
+      - [0.774, 0.1739]
+      - [0.6724, 0.1293]
+      - [0.5653, 0.1071]
+      - [0.4793, 0.0946]
+      - [0.3831, 0.0821]
+      - [0.2869, 0.0834]
+      - [0.2291, 0.0904]
+      - [0.1798, 0.2225]
+      - [0.111, 0.3811]
+      - [0.0438, 0.5438]
+      - [0.0281, 0.5814]
+      - [0.2009, 0.9416]
+      - [0.6568, 0.993]
+      - [0.9914, 0.9833]
+      - [0.9945, 0.5953]
+      - [0.9586, 0.395]
+trigger:
+  # Number of consecutive inference checks with a person's feet in the zone
+  # before the alarm sounds. At ~30 fps with every 3rd frame checked,
+  # 5 checks is about 0.5 s.
+  frames_to_trigger: 5
+  # Empty checks tolerated in a row without resetting the count
+  # (absorbs a single missed detection). 0 = strictly consecutive.
+  miss_tolerance: 0
+  # Quiet period after the alarm finishes, before it can trigger again.
+  # The alarm keeps sounding while anyone is still in the zone, so this only
+  # starts once the zone has been clear for alarm.duration_seconds.
+  cooldown_seconds: 5
+
+alarm:
+  # Your WAV/MP3 (see sounds/README.md).
+  sound_file: sounds/alarm.wav
+  # Keeps sounding until the zone has been clear for this many seconds.
+  duration_seconds: 10
+  # Hard cap for one incident, even if a person is still detected (e.g. a
+  # false positive that never moves). 0 = no cap.
+  max_duration_seconds: 300
+#  volume: 1.0
+  volume: 0.20
+  # afplay -v multiplier
+  # Raise the Mac's output volume to 100% (and unmute) while the alarm plays,
+  # then restore it.
+  force_system_volume: true
+
+snapshots:
+  folder: snapshots
+  jpeg_quality: 90
+
+logging:
+  folder: logs
+  level: INFO
+  max_bytes: 5000000
+  backup_count: 5
+  fps_log_interval_seconds: 30
+
+tracking:
+  # Each person gets an ID for as long as they stay in view (one "visit").
+  # Seconds out of sight before a visit is closed.
+  visit_end_seconds: 5
+  # Checks a new person must be seen in before it counts as a visit.
+  min_visit_checks: 3
+  # Checks in a row in a new area before the path log records the move.
+  area_debounce_checks: 2
+
+recording:
+  # Records video (+ audio) whenever a person is anywhere in view.
+  enabled: true
+  folder: recordings
+  pre_roll_seconds: 5     # footage kept from before they appeared
+  post_roll_seconds: 10   # footage kept after the last person left
+  max_clip_seconds: 600   # long incidents are split into clips this long
+  audio: true
+  # macOS microphone name; list them with:
+  #   ffmpeg -f avfoundation -list_devices true -i ""
+  audio_device: "HD Pro Webcam C920"
+  fps: 30
+  video_bitrate: 4M
+  segment_seconds: 4      # size of the rolling pieces kept on disk
+  buffer_seconds: 30      # rolling buffer kept while nobody is around
+  # Old clips are deleted when either limit is reached.
+  retention_days: 14
+  max_total_gb: 20
+
+events:
+  # Daily activity logs (JSON lines) used by: uv run yardwatch-report
+  folder: events

@@ -1,0 +1,176 @@
+"""Daily activity report from the event log, as Markdown.
+
+    uv run yardwatch-report                      # today
+    uv run yardwatch-report --date yesterday
+    uv run yardwatch-report --date 2026-12-14 --days 7 --out week.md
+
+Built to be pasted into (or piped to) an LLM for review: a short summary, then
+one table row per alarm and per visit, with file paths to the clips, snapshots
+and thumbnails.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from collections import Counter
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+from .config import load_config
+from .events import read_events
+
+LEGEND = """\
+### How to read this
+- **Visit**: one person, from when the camera first saw them until they were out of sight for a
+  few seconds. Visit IDs are `v<date>-<time>-<track>`; the same real person coming back later gets
+  a new visit ID (the system does not recognise faces yet).
+- **Path**: the named areas the person's feet were in, in order (areas are drawn by the owner;
+  ones marked ALARM sound the siren). "-" means they stayed outside all named areas.
+- **Alarm**: yes if the person was in an alarm area while the siren was sounding.
+- **Clip**: video (with audio when available) covering the visit, including a few seconds before
+  and after. One clip can contain several visits.
+- **Monitoring**: periods when the system was running. Nothing is recorded outside them.
+"""
+
+
+def _parse_day(value: str) -> date:
+    v = value.lower()
+    if v == "today":
+        return date.today()
+    if v == "yesterday":
+        return date.today() - timedelta(days=1)
+    return datetime.strptime(value, "%Y-%m-%d").date()
+
+
+def _t(ts: str | None) -> str:
+    return datetime.fromisoformat(ts).strftime("%H:%M:%S") if ts else "?"
+
+
+def _dur(seconds: float | None) -> str:
+    if seconds is None:
+        return "?"
+    s = int(round(seconds))
+    return f"{s // 60}m{s % 60:02d}s" if s >= 60 else f"{s}s"
+
+
+def _rel(path: str | None, base: Path) -> str:
+    if not path:
+        return "-"
+    p = Path(path)
+    try:
+        return str(p.relative_to(base))
+    except ValueError:
+        return str(p)
+
+
+def render_day(events: list[dict], day: date, base: Path) -> str:
+    clips_by_incident: dict[str, list[dict]] = {}
+    for e in events:
+        if e["type"] == "clip_saved":
+            clips_by_incident.setdefault(e["incident"], []).append(e)
+    visits = [e for e in events if e["type"] == "visit_end"]
+    alarm_starts = [e for e in events if e["type"] == "alarm_start"]
+    alarm_ends = [e for e in events if e["type"] == "alarm_end"]
+    runs_start = [e for e in events if e["type"] == "run_start"]
+    runs_stop = [e for e in events if e["type"] == "run_stop"]
+
+    lines = [f"## {day:%A %Y-%m-%d}", ""]
+    if not events:
+        lines += ["No events (the system was not running, or nothing happened).", ""]
+        return "\n".join(lines)
+
+    # Summary
+    clips = [c for cs in clips_by_incident.values() for c in cs]
+    hours = Counter(datetime.fromisoformat(v["start"]).hour for v in visits)
+    busiest = max(hours.items(), key=lambda kv: kv[1]) if hours else None
+    alarmed = sum(1 for v in visits if v.get("alarm"))
+    lines += [
+        "### Summary",
+        f"- Visits: **{len(visits)}** ({alarmed} involved in an alarm)",
+        f"- Alarms: **{len(alarm_starts)}**"
+        + (f", total siren time {_dur(sum(e.get('duration_s', 0) for e in alarm_ends))}" if alarm_ends else ""),
+        f"- Clips saved: **{len(clips)}** ({_dur(sum(c.get('duration_s', 0) for c in clips))} of video)",
+    ]
+    if busiest:
+        lines.append(f"- Busiest hour: {busiest[0]:02d}:00–{busiest[0] + 1:02d}:00 ({busiest[1]} visits)")
+    periods = []
+    for i, r in enumerate(runs_start):
+        stop = next((s for s in runs_stop if s["ts"] >= r["ts"]), None)
+        nxt = runs_start[i + 1]["ts"] if i + 1 < len(runs_start) else None
+        if stop and nxt and stop["ts"] > nxt:
+            stop = None  # that stop belongs to a later run; this run ended without one (crash/kill)
+        periods.append(f"{_t(r['ts'])}–{_t(stop['ts']) if stop else 'end of log'}")
+    if periods:
+        lines.append(f"- Monitoring: {', '.join(periods)}")
+    lines.append("")
+
+    # Alarms
+    if alarm_starts:
+        lines += ["### Alarms", "", "| Time | Siren | Visits | Snapshot |", "|---|---|---|---|"]
+        for a in alarm_starts:
+            end = next((e for e in alarm_ends if e["ts"] >= a["ts"]), None)
+            lines.append(
+                f"| {_t(a['ts'])} | {_dur(end.get('duration_s')) if end else '?'} | "
+                f"{', '.join(a.get('visits') or []) or '-'} | {_rel(a.get('snapshot'), base)} |"
+            )
+        lines.append("")
+
+    # Visits
+    if visits:
+        lines += [
+            "### Visits", "",
+            "| Start | Visit | Duration | Path | Time in areas | Alarm | Clip | Thumbnail |",
+            "|---|---|---|---|---|---|---|---|",
+        ]
+        for v in sorted(visits, key=lambda v: v["start"]):
+            areas = ", ".join(f"{k} {_dur(s)}" for k, s in (v.get("area_seconds") or {}).items() if s >= 0.5)
+            clip_paths = [
+                _rel(c["clip"], base) for inc in v.get("incidents") or [] for c in clips_by_incident.get(inc, [])
+            ]
+            lines.append(
+                f"| {_t(v['start'])} | {v['visit']} | {_dur(v.get('duration_s'))} | "
+                f"{' → '.join(v.get('path') or []) or '-'} | {areas or '-'} | "
+                f"{'yes' if v.get('alarm') else 'no'} | {'<br>'.join(clip_paths) or '-'} | "
+                f"{_rel(v.get('thumbnail'), base)} |"
+            )
+        lines.append("")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="yardwatch-report", description="Markdown activity report")
+    p.add_argument("--config", type=Path, default=Path("config.yaml"))
+    p.add_argument("--date", default="today", help="YYYY-MM-DD, 'today' or 'yesterday' (last day of the report)")
+    p.add_argument("--days", type=int, default=1, help="number of days ending at --date")
+    p.add_argument("--out", type=Path, help="write to this file instead of stdout")
+    p.add_argument("--no-legend", action="store_true", help="omit the 'How to read this' section")
+    args = p.parse_args(argv)
+
+    cfg = load_config(args.config)
+    base = args.config.resolve().parent
+    try:
+        last = _parse_day(args.date)
+    except ValueError:
+        print(f"Bad --date: {args.date}", file=sys.stderr)
+        return 2
+    days = [last - timedelta(days=n) for n in range(max(1, args.days) - 1, -1, -1)]
+    title = f"{days[0]:%Y-%m-%d}" + (f" to {days[-1]:%Y-%m-%d}" if len(days) > 1 else "")
+    areas = ", ".join(f"{a.name} ({'ALARM' if a.alarm else 'logged'})" for a in cfg.areas) or "none"
+
+    parts = [f"# Front yard activity report: {title}", "", f"Areas: {areas}", ""]
+    if not args.no_legend:
+        parts += [LEGEND]
+    for d in days:
+        parts.append(render_day(read_events(cfg.events.folder, f"{d:%Y-%m-%d}"), d, base))
+    text = "\n".join(parts).rstrip() + "\n"
+    if args.out:
+        args.out.write_text(text)
+        print(f"wrote {args.out}")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

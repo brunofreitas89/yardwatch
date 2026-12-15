@@ -1,0 +1,10 @@
+# yardwatch copy of ultralytics 8.4.236 bytetrack.yaml (AGPL-3.0), track_buffer raised.
+# Docs: https://docs.ultralytics.com/modes/track
+
+tracker_type: bytetrack # (str) Tracker backend: bytetrack
+track_high_thresh: 0.25 # (float) First-stage match threshold; raise for cleaner tracks, lower to keep more
+track_low_thresh: 0.1 # (float) Second-stage threshold for low-score matches; balances recovery vs drift
+new_track_thresh: 0.25 # (float) Start a new track if no match ≥ this; higher reduces false tracks
+track_buffer: 60 # (int) Updates to keep lost tracks alive. yardwatch checks ~10x/s, so 60 = ~6 s (longer than tracking.visit_end_seconds)
+match_thresh: 0.8 # (float) Association similarity threshold (IoU/cost); tune with detector quality
+fuse_score: True # (bool) Fuse detection score with motion/IoU for matching; stabilizes weak detections

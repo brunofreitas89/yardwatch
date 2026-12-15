@@ -1,0 +1,384 @@
+# yardwatch: front-yard person intrusion alarm
+
+Watches your front yard through a webcam or RTSP camera. When a **person's feet**
+stay inside a perimeter zone you draw, it plays a loud alarm on the Mac and saves
+an annotated snapshot. It ignores cats, trees, shadows and headlights, because it
+only reacts to YOLO's `person` class. It also ignores people walking past outside
+the zone: it checks where a person stands (the bottom-centre of their box), not
+whether their body overlaps the zone in the picture.
+
+It also keeps a record of who came by:
+
+- **Video clips (with sound)** whenever a person is anywhere in view, including
+  5s before they appeared and 10s after they left.
+- **Visits:** each person gets an ID while they're in view, along with the path
+  they took through the named areas you draw (e.g. street → yard → porch) and
+  the time they spent in each.
+- **A daily report** in Markdown, built from a JSON-lines activity log, ready to
+  paste into an LLM for review.
+
+Stack: [ultralytics](https://github.com/ultralytics/ultralytics) YOLO26n (on
+Apple MPS) · [supervision](https://github.com/roboflow/supervision) `PolygonZone`
+· OpenCV · macOS `afplay`.
+
+## Setup
+
+Requires macOS on Apple Silicon and [uv](https://docs.astral.sh/uv/).
+
+```bash
+cd cam_sec_system
+uv sync                 # creates .venv with Python 3.12 and the pinned packages
+```
+
+Without uv: `python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/pip install -e .`
+
+The model weights (`models/yolo26n.pt`, about 5 MB) download automatically on first run.
+
+### Alarm sound
+
+A generated siren ships at `sounds/alarm.wav`, with `yelp` and `hilo` variants
+next to it. Regenerate or customise it with `scripts/make_alarm_sound.py`, or
+point `alarm.sound_file` at your own WAV/MP3. See [sounds/README.md](sounds/README.md).
+
+### Camera permission (macOS)
+
+macOS only lets apps it has approved use the camera. The approval goes to the app
+you run the command from: Terminal, iTerm, VS Code and so on.
+
+1. Run `uv run yardwatch-zone` once. macOS should ask for camera access. Click **Allow**.
+2. If you're never asked, or the camera fails to open: open **System Settings →
+   Privacy & Security → Camera**, turn on your terminal app, then **quit and
+   reopen** the terminal app.
+
+If you'll run it in the background, for example from a `launchd` job, the
+process that starts it needs the permission instead.
+
+### Microphone permission (for audio in clips)
+
+Clips record sound from the webcam's microphone (`recording.audio_device`, by
+default `"HD Pro Webcam C920"`). macOS asks for **Microphone** access the first
+time, the same way it does for the camera. If access is denied or the device
+name is wrong, yardwatch logs an error and **keeps recording video without
+sound**. To list the device names:
+
+```bash
+ffmpeg -f avfoundation -list_devices true -i ""
+```
+
+Set `recording.audio: false` to record video only.
+
+> **Legal note.** Recording audio of people (passers-by, neighbours, delivery
+> drivers) is restricted in many places, even on your own property. Examples
+> are US states with "two-party consent" and much of the EU. Check the rules
+> where you live before turning it on.
+
+## 1. Draw the areas
+
+You draw one or more **named areas** on the camera image:
+
+- **Alarm areas** (`alarm: true`): a person standing here sounds the siren.
+- **Logged areas** (`alarm: false`): only recorded in each person's path, e.g.
+  `street`, `driveway`, `porch`.
+
+```bash
+uv run yardwatch-zone                          # edit the alarm area ("yard")
+uv run yardwatch-zone --area street            # add/edit a logged-only area
+uv run yardwatch-zone --area porch --alarm     # an area that also sounds the alarm
+uv run yardwatch-zone --list                   # list areas
+uv run yardwatch-zone --delete street          # remove one
+```
+
+Each command grabs a frame from the configured source and opens it in a window.
+Your other areas are shown faintly for reference.
+
+| Input | Action |
+|---|---|
+| Left click | add a point |
+| `u` / right click | undo last point |
+| `r` | reset |
+| `s` | save |
+| `q` / `Esc` | quit |
+
+Saving writes the area to `areas:` in `config.yaml`, keeping your comments. It
+also writes `zone_reference.jpg`, a picture with all areas drawn on it.
+
+**Overlapping areas:** for the path log, a person is placed in the *first*
+listed area that contains their feet. So list small areas (porch) before large
+ones (yard). The alarm checks every alarm area regardless of order.
+
+Points are stored as fractions of the frame (0–1), so areas stay correct if
+you change resolution.
+
+**Draw areas on the ground.** The check uses where a person's feet are, so
+outline the patch of lawn or path that counts as "inside" (stop at the property
+line, not the sidewalk).
+
+To draw it on a recorded video instead: `uv run yardwatch-zone --source clip.mp4`.
+
+## 2. Run
+
+```bash
+uv run yardwatch                # headless (default)
+uv run yardwatch --show         # preview window: boxes, zone, current state; q/Esc quits
+uv run yardwatch --mute         # no sound; still logs and saves snapshots
+uv run yardwatch --no-record    # don't record clips this run
+```
+
+### Area check at start
+
+With `--show`, yardwatch first opens a **live camera view with your areas drawn
+on top**. If the camera has been moved, you'll see the outlines no longer sit
+where they should. Nudge the camera back, or redraw:
+
+| Key | Action |
+|---|---|
+| `Enter` / `Space` / `K` | keep the areas and start watching |
+| `E` | draw a new alarm area on the current frame (the old outline is shown for reference); `S` saves, `Q` goes back |
+| `1`–`9` | draw a new version of area N (listed on screen) |
+| `Q` / `Esc` | quit without watching |
+
+After a redraw you're back at the live check, so you can confirm before pressing
+Enter. Skip the check with `--no-check`. Use `--check` to get it without the
+preview window, e.g. headless watching after a quick look.
+
+Stop it with **Ctrl+C**. That stops any alarm that's playing and releases the
+camera. Press Ctrl+C a second time to force-quit.
+
+### What triggers it
+
+The program moves through four states:
+
+```
+IDLE ─person in zone─▶ ARMED_CANDIDATE ─N checks in a row─▶ ALARMING ─zone clear for duration─▶ COOLDOWN ─cooldown─▶ IDLE
+```
+
+- **One check** = one YOLO inference. Inference runs on every `model.inference_every_n_frames`-th frame.
+- **`trigger.frames_to_trigger`** = how many checks in a row must see a person's
+  feet in the zone. One empty check resets the count, unless
+  `trigger.miss_tolerance` is above 0.
+- **ALARMING** loops the sound and saves one snapshot to `snapshots/`. **It keeps
+  sounding while anyone is still in the zone.** Every check that sees a person
+  pushes the end time out, and the alarm stops only once the zone has been clear
+  for `alarm.duration_seconds`. Someone who lingers, or steps out and comes back,
+  hears it continuously.
+- **`alarm.max_duration_seconds`** (default 300) caps one incident. That way a
+  false positive that never moves (a statue, a coat on a chair) can't sound
+  forever. After the cap the program goes through cooldown and has to pass the
+  debounce again. Set it to 0 for no cap.
+- **COOLDOWN** lasts `trigger.cooldown_seconds`. It starts when the alarm ends, and nothing triggers during it.
+
+In the preview, alarm-area outlines change colour with the state: yellow for
+IDLE, orange for ARMED_CANDIDATE, red for ALARMING, blue for COOLDOWN. Logged-only
+areas are cyan. People in an alarm area get red boxes, everyone else gets green
+boxes, and each box is labelled with the person's track ID (`#7`). The dot marks
+the feet point used for the check. `REC` in the status bar means a clip is being
+recorded.
+
+### Loudness
+
+By default (`alarm.force_system_volume: true`), the Mac's output volume is set to
+100% and unmuted while the alarm plays, then put back. Without that, a muted Mac
+would sound a silent alarm. `alarm.volume` is passed to `afplay -v`.
+
+## 3. Test on a video file
+
+Run the whole pipeline on a recording instead of the camera:
+
+```bash
+uv run yardwatch --source path/to/clip.mp4 --show --mute
+```
+
+For a video file, every frame is processed in order, so the same file always
+gives the same result. Debounce and cooldown use the **video's own timeline**,
+so the result is the same however fast your Mac processes it. The alarm sound,
+when not muted, still plays in real time.
+
+To record a test clip with the webcam:
+
+```bash
+ffmpeg -f avfoundation -framerate 30 -video_size 1280x720 -i "0" -t 30 clip.mp4
+```
+
+## Recordings, visits and the daily report
+
+### Clips
+
+When a person appears anywhere in view, yardwatch saves a clip:
+
+- **What's in it:** from `recording.pre_roll_seconds` (5s) before they were
+  first seen until `recording.post_roll_seconds` (10s) after the last person was
+  seen. If someone comes back within the post-roll, it's the same clip.
+- **Long incidents** are split every `recording.max_clip_seconds` (10 min).
+- **Format:** H.264 video, using the Mac's hardware encoder, plus AAC audio.
+- **Location:** `recordings/YYYY-MM-DD/i<date>-<time>.mp4`, with a thumbnail
+  per visit in `recordings/YYYY-MM-DD/thumbs/`.
+- **How it captures the moments before detection:** a rolling 60-second buffer
+  of 4-second pieces lives in `recordings/.buffer/`. When an incident ends, the
+  pieces covering it are joined without re-encoding. While nobody is around,
+  only that minute of footage exists on disk.
+- **Deleting old clips** happens automatically when clips are older than
+  `recording.retention_days` (14) or the folder is over
+  `recording.max_total_gb` (20 GB). Oldest go first.
+- **Other sources:** with an **RTSP camera**, ffmpeg records the stream
+  directly, including the camera's own audio if it has any. With a **video
+  file** (test mode), clips are cut from the file.
+
+Recording needs `ffmpeg` (`brew install ffmpeg`). Without it, yardwatch logs an
+error and keeps running without clips.
+
+### Visits
+
+Every person gets a track ID while they're in view (ByteTrack, through
+ultralytics). A **visit** runs from the first sighting until they've been out of
+sight for `tracking.visit_end_seconds` (5s). Each visit records:
+
+- start and end time, and duration
+- path through your named areas, and time spent in each
+- time spent in an alarm area, and whether they were there while the siren was sounding
+- the best thumbnail of the person, and the clip(s) they appear in
+
+**Limits:**
+- IDs last for one visit. Someone who leaves and comes back later gets a new
+  visit ID. Recognising the same person across visits, and naming them, is the
+  planned next step (face recognition).
+- If two people cross paths, the tracker can occasionally swap or restart an ID.
+
+### Activity log
+
+`events/YYYY-MM-DD.jsonl` has one JSON object per line. Every line has `ts`
+(local time, ISO 8601) and `type`. The types are:
+
+| Type | Main fields |
+|---|---|
+| `run_start` / `run_stop` | source, areas / triggers, visits, clips |
+| `visit_start` | visit, track, area |
+| `area_enter` / `area_exit` | visit, area |
+| `visit_end` | visit, start, end, duration_s, path, area_seconds, alarm_area_s, alarm, thumbnail, incidents |
+| `alarm_start` / `alarm_end` | visits, people, snapshot, incident / duration_s |
+| `clip_saved` | incident, clip, start, end, duration_s, visits |
+
+### Daily report (for you or an LLM)
+
+```bash
+uv run yardwatch-report                          # today, printed as Markdown
+uv run yardwatch-report --date yesterday
+uv run yardwatch-report --days 7 --out week.md   # the last 7 days to a file
+```
+
+The report has a short summary, tables of alarms and visits with their paths
+and clip/thumbnail paths, and a "How to read this" section for an LLM reviewer.
+Leave that section out with `--no-legend`.
+
+Example row:
+
+| Start | Visit | Duration | Path | Time in areas | Alarm | Clip |
+|---|---|---|---|---|---|---|
+| 14:02:06 | v20261214-140206-2 | 41s | street → yard → porch | street 3s, yard 30s, porch 8s | yes | recordings/2026-12-14/i20261214-140201.mp4 |
+
+## Keeping the Mac awake
+
+```bash
+caffeinate -i uv run yardwatch
+```
+
+`caffeinate -i` stops the Mac from going to sleep when idle while yardwatch is
+running. Notes:
+
+- **Lid closed:** a MacBook sleeps when the lid closes, unless it's on power with
+  an external display connected (clamshell mode). Keep the lid open.
+- **Display:** add `-d` (`caffeinate -di`) if you also want the screen kept on.
+  The program doesn't need it.
+
+## Switching to an RTSP camera
+
+In `config.yaml`:
+
+```yaml
+source: "rtsp://user:password@192.168.1.50:554/stream1"
+```
+
+The exact path (`/stream1`, `/h264Preview_01_main`, ...) depends on the camera
+model; check its manual. Then redraw the areas (`uv run yardwatch-zone`), because
+the view is different.
+
+- RTSP runs over TCP by default (`capture.rtsp_transport`), which is more reliable over Wi-Fi.
+- Passwords are hidden in the logs.
+- If the stream drops, yardwatch reconnects. It waits 1 s, then 2 s, 4 s and so
+  on, up to 30 s between tries. Every reconnect is logged.
+- An IR-capable outdoor IP camera is the real fix for night-time. A webcam
+  behind window glass sees reflections and has no night vision.
+
+## Program logs
+
+- **Console:** human-readable.
+- **`logs/yardwatch.log`:** one `key=value` line per event; the file rotates at
+  5 MB and the last 5 files are kept.
+- **What's logged:** state changes, triggers (with the snapshot path),
+  connects/reconnects, and a `stats` line every 30 s with frame rate, inference
+  rate and average inference time.
+
+```bash
+grep 'msg="trigger' logs/yardwatch.log
+```
+
+## Tests
+
+```bash
+uv run pytest
+```
+
+Covered without a camera:
+
+- the state machine: debounce, miss tolerance, cooldown, no re-trigger, alarm extension
+- zone membership: inside, outside, straddling the edge, overlapping named areas
+- config round-trip: saving and deleting areas, migrating the old single-zone config
+- the alarm loop, using a fake player command
+- visits: confirmation, path, debounced area changes, time per area, timeouts
+- clip timing: pre/post-roll, merging, splitting, pruning; retention; the report
+- a real ffmpeg recording with a synthetic tone in place of the microphone
+
+## Project layout
+
+```
+config.yaml                 settings (areas written by yardwatch-zone)
+src/yardwatch/
+  app.py                    main loop, CLI (yardwatch)
+  zone_tool.py              area editor (yardwatch-zone)
+  startup.py                live keep-or-redraw area check before watching
+  report.py                 Markdown activity report (yardwatch-report)
+  config.py                 pydantic config models, comment-preserving save
+  source.py                 camera / RTSP / file sources, reconnect, latest-frame reader
+  detector.py               YOLO + ByteTrack → supervision Detections with track IDs
+  trackers/bytetrack.yaml   tracker settings (longer lost-track buffer)
+  zone.py                   named areas → sv.PolygonZone (BOTTOM_CENTER)
+  visits.py                 track IDs → visits, paths, thumbnails, events
+  events.py                 JSONL activity log
+  recorder.py               ffmpeg rolling-segment recorder, clips, retention
+  state.py                  IDLE/ARMED_CANDIDATE/ALARMING/COOLDOWN state machine
+  alarm.py                  Alarm interface, AfplayAlarm, CompositeAlarm, LogAlarm
+  annotate.py               preview / snapshot drawing
+  logging_setup.py          console + rotating key=value file log
+scripts/make_alarm_sound.py siren generator
+tests/                      pytest suite (no camera or microphone needed)
+```
+
+### Adding another alarm (Telegram, relay siren, ...)
+
+Subclass `yardwatch.alarm.Alarm`. Implement `trigger(event)`, which must return
+quickly, so do slow network work in a thread, and `stop()`. Then add it in
+`build_alarm()` in `app.py`. `AlarmEvent` carries the time, the number of people
+in the zone, and the snapshot path. `CompositeAlarm` keeps one failing sink from
+affecting the others.
+
+## Dependencies and licence
+
+Versions are pinned in `pyproject.toml` / `uv.lock`. `requirements.txt` is
+generated with:
+
+```bash
+uv export --no-hashes --no-dev --no-emit-project -o requirements.txt
+```
+
+**Licence:** yardwatch is released under the [GNU AGPL-3.0](LICENSE), the same
+licence as Ultralytics YOLO, which it builds on. If you run a modified version
+as a network service, the AGPL requires you to offer its source to its users.

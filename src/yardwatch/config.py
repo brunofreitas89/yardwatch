@@ -1,0 +1,294 @@
+"""Configuration: YAML file -> validated pydantic models.
+
+Relative paths in the config are resolved against the config file's directory,
+so the app behaves the same no matter which directory it is launched from.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from ruamel.yaml import YAML
+from ruamel.yaml.comments import CommentedSeq
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class CaptureConfig(_Strict):
+    # Only applied to local camera devices (ignored for RTSP / files).
+    width: int = Field(1280, gt=0)
+    height: int = Field(720, gt=0)
+    # Only used for rtsp:// sources. TCP is far more reliable than UDP over Wi-Fi.
+    rtsp_transport: Literal["tcp", "udp"] = "tcp"
+    open_timeout_seconds: float = Field(10.0, gt=0)
+    read_timeout_seconds: float = Field(10.0, gt=0)
+    reconnect_initial_backoff_seconds: float = Field(1.0, gt=0)
+    reconnect_max_backoff_seconds: float = Field(30.0, gt=0)
+
+
+class ModelConfig(_Strict):
+    path: str = "models/yolo26n.pt"
+    confidence: float = Field(0.45, ge=0.0, le=1.0)
+    imgsz: int = Field(640, gt=0)
+    # "auto" = MPS if available, else CPU. Can also be "mps" or "cpu".
+    device: Literal["auto", "mps", "cpu"] = "auto"
+    inference_every_n_frames: int = Field(3, ge=1)
+
+
+class AreaConfig(_Strict):
+    # Short name used in logs and reports, e.g. "porch", "driveway", "sidewalk".
+    name: str = Field(min_length=1, max_length=40, pattern=r"^[A-Za-z0-9_\- ]+$")
+    # True: a person standing here sounds the alarm. False: only logged.
+    alarm: bool = False
+    # Polygon vertices, normalized to 0..1 of frame width/height.
+    points: list[tuple[float, float]] = Field(min_length=3)
+
+    @field_validator("points")
+    @classmethod
+    def _check_points(cls, v: list[tuple[float, float]]) -> list[tuple[float, float]]:
+        for x, y in v:
+            if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+                raise ValueError(f"area point ({x}, {y}) is not normalized to 0..1")
+        return v
+
+
+class TrackingConfig(_Strict):
+    # Seconds a person can be out of sight before their visit is closed.
+    visit_end_seconds: float = Field(5.0, gt=0)
+    # Checks a new track must be seen in before it counts as a visit
+    # (filters one-off false detections).
+    min_visit_checks: int = Field(3, ge=1)
+    # Checks in a row a person must be in a new area before their path records it
+    # (stops feet flickering on an area edge from logging enter/exit noise).
+    area_debounce_checks: int = Field(2, ge=1)
+
+
+class RecordingConfig(_Strict):
+    enabled: bool = True
+    folder: Path = Path("recordings")
+    # Seconds of footage kept from before a person was first detected.
+    pre_roll_seconds: float = Field(5.0, ge=0)
+    # Seconds kept after the last person left the frame.
+    post_roll_seconds: float = Field(10.0, ge=0)
+    # Long incidents are split into clips of at most this length.
+    max_clip_seconds: float = Field(600.0, gt=0)
+    audio: bool = True
+    # macOS audio input name (see README: `ffmpeg -f avfoundation -list_devices true -i ""`).
+    audio_device: str = "HD Pro Webcam C920"
+    fps: int = Field(30, ge=1, le=60)
+    video_bitrate: str = "4M"
+    segment_seconds: float = Field(4.0, gt=0)
+    # Rolling buffer kept on disk while nobody is around.
+    buffer_seconds: float = Field(60.0, gt=0)
+    retention_days: float = Field(14.0, gt=0)
+    max_total_gb: float = Field(20.0, gt=0)
+
+    @model_validator(mode="after")
+    def _check_buffer(self) -> "RecordingConfig":
+        if self.buffer_seconds < self.pre_roll_seconds + 2 * self.segment_seconds:
+            raise ValueError("recording.buffer_seconds must cover pre_roll_seconds + 2 segments")
+        return self
+
+
+class EventsConfig(_Strict):
+    # Daily JSONL activity logs (one event per line) for review and reports.
+    folder: Path = Path("events")
+
+
+class TriggerConfig(_Strict):
+    frames_to_trigger: int = Field(5, ge=1)
+    miss_tolerance: int = Field(0, ge=0)
+    cooldown_seconds: float = Field(60.0, ge=0)
+
+
+class AlarmConfig(_Strict):
+    sound_file: Path = Path("sounds/alarm.wav")
+    # Keep sounding until the zone has been clear for this long.
+    duration_seconds: float = Field(30.0, gt=0)
+    # Hard cap for one incident even if a person is still detected (0 = no cap).
+    max_duration_seconds: float = Field(300.0, ge=0)
+    # afplay -v volume multiplier (1.0 = file's own level).
+    volume: float = Field(1.0, gt=0)
+    # Temporarily set macOS output volume to 100% (and unmute) while sounding.
+    force_system_volume: bool = True
+
+    @model_validator(mode="after")
+    def _check_cap(self) -> "AlarmConfig":
+        if self.max_duration_seconds and self.max_duration_seconds < self.duration_seconds:
+            raise ValueError("alarm.max_duration_seconds must be 0 or >= alarm.duration_seconds")
+        return self
+
+
+class SnapshotConfig(_Strict):
+    folder: Path = Path("snapshots")
+    jpeg_quality: int = Field(90, ge=1, le=100)
+
+
+class LoggingConfig(_Strict):
+    folder: Path = Path("logs")
+    level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    max_bytes: int = Field(5_000_000, gt=0)
+    backup_count: int = Field(5, ge=0)
+    fps_log_interval_seconds: float = Field(30.0, gt=0)
+
+
+class AppConfig(_Strict):
+    # Device index (0), rtsp:// URL, or a video file path.
+    source: int | str = 0
+    show_preview: bool = False
+    capture: CaptureConfig = CaptureConfig()
+    model: ModelConfig = ModelConfig()
+    areas: list[AreaConfig] = Field(default_factory=list)
+    trigger: TriggerConfig = TriggerConfig()
+    alarm: AlarmConfig = AlarmConfig()
+    snapshots: SnapshotConfig = SnapshotConfig()
+    logging: LoggingConfig = LoggingConfig()
+    tracking: TrackingConfig = TrackingConfig()
+    recording: RecordingConfig = RecordingConfig()
+    events: EventsConfig = EventsConfig()
+
+    @field_validator("areas")
+    @classmethod
+    def _unique_names(cls, v: list[AreaConfig]) -> list[AreaConfig]:
+        names = [a.name for a in v]
+        dupes = {n for n in names if names.count(n) > 1}
+        if dupes:
+            raise ValueError(f"duplicate area names: {sorted(dupes)}")
+        return v
+
+    def resolve_paths(self, base_dir: Path) -> "AppConfig":
+        """Return a copy with relative filesystem paths anchored at base_dir."""
+
+        def anchor(p: Path) -> Path:
+            p = p.expanduser()
+            return p if p.is_absolute() else (base_dir / p).resolve()
+
+        data = self.model_copy(deep=True)
+        data.alarm.sound_file = anchor(data.alarm.sound_file)
+        data.snapshots.folder = anchor(data.snapshots.folder)
+        data.logging.folder = anchor(data.logging.folder)
+        data.recording.folder = anchor(data.recording.folder)
+        data.events.folder = anchor(data.events.folder)
+        model_path = Path(data.model.path).expanduser()
+        # A bare name like "yolo26n.pt" is left alone so ultralytics can resolve it.
+        if not model_path.is_absolute() and model_path.parent != Path("."):
+            data.model.path = str((base_dir / model_path).resolve())
+        if isinstance(data.source, str) and "://" not in data.source and not data.source.isdigit():
+            data.source = str(anchor(Path(data.source)))
+        return data
+
+
+def _yaml() -> YAML:
+    y = YAML()  # round-trip mode: preserves comments and ordering
+    y.preserve_quotes = True
+    y.indent(mapping=2, sequence=4, offset=2)
+    return y
+
+
+def load_config(path: Path) -> AppConfig:
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"Config file not found: {path}")
+    raw = _migrate_legacy_zone(_yaml().load(path.read_text()) or {})
+    cfg = AppConfig.model_validate(_to_plain(raw))
+    return cfg.resolve_paths(path.parent.resolve())
+
+
+def _migrate_legacy_zone(data):
+    """Older configs had a single `zone: {points: [...]}`; treat it as alarm area "yard"."""
+    if "zone" in data and "areas" not in data:
+        zone = data.pop("zone") or {}
+        points = list(zone.get("points") or [])
+        data["areas"] = [{"name": "yard", "alarm": True, "points": points}] if points else []
+    return data
+
+
+def _point_seq(points: list[tuple[float, float]]) -> CommentedSeq:
+    seq = CommentedSeq()
+    for x, yv in points:
+        pt = CommentedSeq([round(float(x), 4), round(float(yv), 4)])
+        pt.fa.set_flow_style()
+        seq.append(pt)
+    return seq
+
+
+AREAS_HELP = (
+    "Named areas, drawn with: uv run yardwatch-zone --area NAME [--alarm]\n"
+    "alarm: true sounds the alarm; alarm: false is only logged.\n"
+    "If areas overlap, the first one listed wins for the path log."
+)
+
+
+def _empty_areas(data) -> None:
+    """ruamel writes an empty commented list as invalid YAML (and mangles the
+    next key), so move the help text above the key and write `areas: []`."""
+    data.ca.items.pop("areas", None)
+    empty = CommentedSeq()
+    empty.fa.set_flow_style()
+    data["areas"] = empty
+    data.yaml_set_comment_before_after_key("areas", before=AREAS_HELP)
+
+
+def _write_validated(path: Path, y: YAML, data) -> None:
+    # Validate before writing so a bad save can never corrupt the config.
+    AppConfig.model_validate(_to_plain(data))
+    with path.open("w") as f:
+        y.dump(data, f)
+
+
+def save_area(path: Path, name: str, points: list[tuple[float, float]], alarm: bool | None = None) -> None:
+    """Create or replace one named area in the YAML file, keeping comments intact.
+
+    `alarm=None` keeps an existing area's alarm flag (new areas default to False).
+    """
+    path = Path(path)
+    y = _yaml()
+    data = _migrate_legacy_zone(y.load(path.read_text()) or {})
+    areas = data.get("areas")
+    if areas is None:
+        areas = CommentedSeq()
+        data["areas"] = areas
+    if hasattr(areas, "fa") and areas.fa.flow_style():
+        areas.fa.set_block_style()
+    for area in areas:
+        if area["name"] == name:
+            area["points"] = _point_seq(points)
+            if alarm is not None:
+                area["alarm"] = alarm
+            break
+    else:
+        areas.append({"name": name, "alarm": bool(alarm), "points": _point_seq(points)})
+    _write_validated(path, y, data)
+
+
+def delete_area(path: Path, name: str) -> bool:
+    path = Path(path)
+    y = _yaml()
+    data = _migrate_legacy_zone(y.load(path.read_text()) or {})
+    areas = data.get("areas") or []
+    for i, area in enumerate(areas):
+        if area["name"] == name:
+            del areas[i]
+            if not areas:
+                _empty_areas(data)
+            _write_validated(path, y, data)
+            return True
+    return False
+
+
+def save_zone_points(path: Path, points: list[tuple[float, float]]) -> None:
+    """Backward-compatible helper: set the points of alarm area "yard"."""
+    save_area(path, "yard", points, alarm=True)
+
+
+def _to_plain(obj):
+    """Convert ruamel's commented containers into plain dict/list."""
+    if isinstance(obj, dict):
+        return {str(k): _to_plain(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_to_plain(v) for v in obj]
+    return obj

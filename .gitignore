@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+logs/
+snapshots/
+models/
+zone_reference.jpg
+recordings/
+events/
+.DS_Store
+.idea/
