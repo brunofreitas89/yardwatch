@@ -24,6 +24,7 @@ from yardwatch.events import EventLog, WallClock
 from yardwatch.floor import Distance, FloorPlane, foot_point, total, walked
 from yardwatch.movement import MovementRecorder, resolve_view, view_shift
 from yardwatch.tracks import TrackStore, VisitPoints
+from yardwatch.views import look_at, shift_between
 from yardwatch.visits import VisitTracker
 
 from conftest import EXAMPLE, make_user_config
@@ -73,6 +74,12 @@ def scene(seed=1, shape=(H, W)):
 
 def crop(img, dx=0, dy=0):
     return img[100 + dy:100 + dy + H, 100 + dx:100 + dx + W].copy()
+
+
+def at_night(img, seed=0, light=0.12):
+    """Dark, with less contrast in the shadows, and noisy."""
+    noise = np.random.default_rng(seed).normal(0, 5, img.shape)
+    return np.clip((img / 255.0) ** 2.2 * light * 255 + noise, 0, 255).astype(np.uint8)
 
 
 # -- geometry and distance ---------------------------------------------------
@@ -125,6 +132,21 @@ def test_walk_of_known_length(pixels, start, end):
     assert d.metres == pytest.approx(length, rel=0.12) and d.complete
 
 
+@pytest.mark.parametrize("leg, low", [(2, 0.85), (3, 0.9), (5, 0.94)])
+@pytest.mark.parametrize("pixels", [1, 4])
+def test_pacing_up_and_down(leg, low, pixels):
+    one = np.linspace(-leg / 2, leg / 2, round(leg / 1.3 * 5))
+    x = np.concatenate([one, one[::-1]] * 10)
+    d = metres_of(seen(x, 7) + jitter(len(x), pixels))
+    assert low * 20 * leg < d.metres < 1.02 * 20 * leg
+
+
+def test_walking_in_a_circle():
+    a = np.arange(0, 6 * np.pi, 1.3 * 0.2 / 2)
+    d = metres_of(seen(2 * np.sin(a), 8 + 2 * np.cos(a)) + jitter(len(a), 2))
+    assert d.metres == pytest.approx(12 * np.pi, rel=0.1)
+
+
 def test_walk_stand_walk():
     x = np.concatenate([np.linspace(-2, 0, 11), np.zeros(600), np.linspace(0, 2, 11)])
     d = metres_of(seen(x, 7) + jitter(len(x), 2))
@@ -141,12 +163,33 @@ def test_uncalibrated_is_unknown_and_partial_is_a_minimum():
     assert far.metres is None and far.describe() == "unknown"
 
 
+@pytest.mark.parametrize("stand", [60, 600, 3600])
+def test_standing_around_does_not_hide_an_unmeasured_walk(stand):
+    still, away = np.repeat(seen(0, 6), stand * 5, axis=0), seen(0, np.linspace(6, 60, 208))
+    d = metres_of(np.r_[still, away, away[::-1]])  # 108 m, most of it out of range
+    assert d.status == "partial" and d.describe().startswith("at least")
+    assert metres_of(still).status == "complete"
+
+
+def test_short_gaps_are_fine_but_a_detour_out_of_sight_is_partial():
+    x = np.linspace(-2, 2, 40)
+    visible = np.ones(40, bool)
+    visible[:3] = visible[-3:] = visible[20:24] = False  # half out of frame walking in and out, a glitch
+    assert metres_of(seen(x, 7), visible=visible).status == "complete"
+    visible[10:26] = False
+    assert metres_of(seen(x, 7), visible=visible).status == "partial"
+    t = np.arange(40) * 0.2
+    t[20:] += 4  # not detected for 4 s...
+    assert walked(t, seen(x * 0, 7), np.ones(40, bool), PLANE).status == "complete"  # ...on one spot
+    assert walked(t, seen(x + (x > 0), 7), np.ones(40, bool), PLANE).status == "partial"
+
+
 def test_jump_to_another_person_is_not_distance():
     xy = np.r_[np.repeat(seen(-2, 6), 50, 0), np.repeat(seen(3, 10), 50, 0)]
-    assert metres_of(xy).metres == pytest.approx(0, abs=0.01)
+    assert metres_of(xy).metres == pytest.approx(0, abs=0.01) and metres_of(xy).partial
     glitch = np.repeat(seen(0, 7), 50, axis=0)
     glitch[25] = seen(3, 11)[0]
-    assert metres_of(glitch).metres == pytest.approx(0, abs=0.01)
+    assert metres_of(glitch).metres == pytest.approx(0, abs=0.01) and metres_of(glitch).complete
 
 
 def test_hidden_feet_do_not_count():
@@ -172,6 +215,10 @@ def test_totals():
     assert total([a, b]).metres == 15 and total([a, b]).complete
     assert total([a, unknown]).describe() == "at least 10 m"
     assert total([unknown]).metres is None and total([]).metres is None
+    # One short partial visit next to a long complete one.
+    assert total([Distance(10, 1, 5000), Distance(3, 0.4, 20, partial=True)]).status == "partial"
+    doubt = total([a, Distance(5, confirmed=False)])
+    assert doubt.status == "unconfirmed" and doubt.describe() == "15 m (unconfirmed)"
 
 
 # -- database ----------------------------------------------------------------
@@ -254,6 +301,55 @@ def test_migrations_upgrade_an_existing_database(tmp_path, monkeypatch):
         TrackStore(tmp_path)
 
 
+def test_migration_can_rebuild_the_visits_table(tmp_path, monkeypatch):
+    with TrackStore(tmp_path, create=True) as s:
+        view = s.add_view("x", crop(scene()))
+        s.calibrate(view.id, RECT, 3, 4)
+        s.add(view.id, [walk()])
+    rebuild = ["CREATE TABLE visits_new (id INTEGER PRIMARY KEY, visit_id TEXT NOT NULL UNIQUE, "
+               "view_id INTEGER NOT NULL REFERENCES views(id), track_id INTEGER NOT NULL, started_at REAL NOT NULL, "
+               "ended_at REAL NOT NULL, test INTEGER NOT NULL, run TEXT NOT NULL, shared_id INTEGER NOT NULL DEFAULT 0, "
+               "person TEXT)",
+               "INSERT INTO visits_new SELECT *, NULL FROM visits", "DROP TABLE visits",
+               "ALTER TABLE visits_new RENAME TO visits"]
+    monkeypatch.setattr(tracks, "MIGRATIONS", [*tracks.MIGRATIONS, rebuild])
+    with TrackStore(tmp_path) as s:
+        (track,) = s.tracks(DAY)
+        assert len(track.t) == 30 and track.distance().complete
+        s.prune(30, now=(T0 + timedelta(days=90)).timestamp())  # references work again afterwards
+        assert s._db.execute("SELECT count(*) FROM points").fetchone() == (0,)
+        s.add(view.id, [walk()])
+    # A step that loses rows others refer to is refused as a whole.
+    monkeypatch.setattr(tracks, "MIGRATIONS", [*tracks.MIGRATIONS, ["DELETE FROM visits"]])
+    with pytest.raises(RuntimeError, match="break references"):
+        TrackStore(tmp_path)
+    monkeypatch.setattr(tracks, "MIGRATIONS", tracks.MIGRATIONS[:-1])
+    with TrackStore(tmp_path) as s:
+        assert len(s.tracks(DAY)) == 1
+
+
+def test_two_runs_with_the_same_visit_id_are_not_mixed(store):
+    a, b = store.add_view("device:0", crop(scene())), store.add_view("file:x", crop(scene(2)))
+    store.calibrate(a.id, RECT, 3, 4)
+    assert store.add(a.id, [walk("same", n=20)], run="one") == []
+    assert store.add(b.id, [walk("same", n=30, y=9)], test=True, run="two") == ["same"]
+    assert store.add(a.id, [walk("same", n=25)], run="one") == []  # the first run carries on
+    track = store.track("same")
+    assert len(track.t) == 25 and track.view.id == a.id and not track.test and track.shared_id
+    d = store.distance("same")
+    assert d.status == "unknown" and "two runs" in d.reason
+
+
+def test_pruning_spares_views_in_use_or_borrowed_from(store):
+    now = time.time()
+    used = store.add_view("d", crop(scene()), now=now - 9 * 86400)
+    night = store.add_view("d", crop(scene(2)), now=now - 9 * 86400, assumed_view=used.id)
+    store.add_view("d", crop(scene(3)), now=now)
+    store.prune(1, now=now, keep_views=[night.id])
+    assert {used.id, night.id} <= {v.id for v in store.views()}
+    store.add(night.id, [walk()])
+
+
 def test_reading_does_not_create_a_database(tmp_path):
     with pytest.raises(FileNotFoundError):
         TrackStore(tmp_path / "movement")
@@ -273,6 +369,9 @@ def test_view_shift_same_moved_and_unsure():
     assert view_shift(here, crop(big, dx=60)) == pytest.approx(60 / W, abs=0.01)
     assert view_shift(here, np.zeros_like(here)) is None
     assert view_shift(here, crop(scene(9))) is None
+    for shift, expected in ((0, 0), (60, 60 / W)):  # a noisy night, against day and against itself
+        night = look_at([at_night(crop(big, dx=shift), seed) for seed in range(8)])
+        assert shift_between(look_at(here), night) == pytest.approx(expected, abs=0.01)
 
 
 def test_views_follow_the_camera(store):
@@ -284,8 +383,38 @@ def test_views_follow_the_camera(store):
     assert verdict == "moved" and moved.id != first.id
     # Nudged back: the first view and its calibration are used again.
     assert resolve_view(store, "device:0", crop(big)) == (first, "same")
-    assert resolve_view(store, "device:0", np.zeros((H, W, 3), np.uint8)) == (first, "unsure")
+    dark, verdict = resolve_view(store, "device:0", np.zeros((H, W, 3), np.uint8))
+    assert verdict == "unsure" and dark.assumed_view == first.id and not dark.confirmed
+    other, verdict = resolve_view(store, "device:0", crop(scene(9)))  # daylight, somewhere else
+    assert verdict == "moved" and other.confirmed and other.plane is None
     assert resolve_view(store, "device:1", crop(big))[1] == "new"
+
+
+def test_unconfirmed_views_borrow_a_calibration_and_say_so(store):
+    day = store.add_view("device:0", crop(scene()))
+    store.calibrate(day.id, RECT, 3, 4)
+    black = np.zeros((H, W, 3), np.uint8)
+    night, _ = resolve_view(store, "device:0", black)
+    store.add(night.id, [walk("n")])
+    d = store.distance("n")
+    assert d.status == "unconfirmed" and not d.complete
+    assert d.metres == pytest.approx(4, abs=0.3) and d.describe().endswith("(unconfirmed)")
+    merged = store.merge_view(night.id, day.id)
+    assert merged.id == day.id and store.distance("n").status == "complete"
+    other, _ = resolve_view(store, "device:0", black)
+    store.add(other.id, [walk("o")])
+    store.separate_view(other.id)  # it had moved after all
+    assert store.distance("o").status == "unknown"
+
+
+def test_night_first_then_different_day_positions_do_not_share_a_view(store):
+    black = np.zeros((H, W, 3), np.uint8)
+    first, _ = resolve_view(store, "d", black)
+    big = scene()
+    a, va = resolve_view(store, "d", crop(big))
+    b, vb = resolve_view(store, "d", crop(big, dx=80))
+    assert (va, vb) == ("unsure", "unsure") and len({first.id, a.id, b.id}) == 3
+    assert resolve_view(store, "d", crop(big))[0].id == a.id
 
 
 # -- recording during a run --------------------------------------------------
@@ -350,8 +479,9 @@ def test_readable_while_running_and_empty_picture_preferred(run_parts):
     while rec._writer.view is None or not (cfg.folder / "views").exists():
         assert time.monotonic() < deadline
         time.sleep(0.02)
-    feed(rec, visits, 2.0, frame)
-    for i in range(21, 40):
+    for i in range(20, 31):  # empty for a second
+        feed(rec, visits, i * 0.1, frame)
+    for i in range(31, 50):
         feed(rec, visits, i * 0.1, frame, (1, box_at(0, 7)))
     time.sleep(0.3)
     with TrackStore(cfg.folder) as s:  # the recorder is still open
@@ -360,6 +490,180 @@ def test_readable_while_running_and_empty_picture_preferred(run_parts):
         assert len(track.t) >= 15
         assert np.abs(cv2.imread(str(track.view.background)).astype(int) - frame).mean() < 10
     rec.close()
+
+
+def wait_for(condition, seconds=10):
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.01)
+
+
+def night_world(big):
+    """A street lamp pattern that has nothing in common with the day picture."""
+    return np.clip(at_night(scene(77), light=0.2).astype(int), 0, 255).astype(np.uint8)
+
+
+def test_a_run_into_daylight_confirms_the_night_and_teaches_it(run_parts, monkeypatch):
+    """Starts in a light the view isn't known in; dawn then shows it's the same place."""
+    cfg, wall, visits = run_parts
+    monkeypatch.setattr(movement, "VIEW_CHECK_SECONDS", 0.05)
+    day, night = crop(scene()), crop(night_world(scene()))
+    dawn = np.where(np.arange(W)[None, :, None] < W // 2, night, day)  # both can be recognised in it
+    with TrackStore(cfg.folder, create=True) as s:
+        view = s.add_view("device:0", day)
+        s.calibrate(view.id, RECT, 3, 4)
+    rec = MovementRecorder(cfg, "device:0", wall)
+    ts = [0.0]
+
+    def go(frame, until):
+        def step():
+            ts[0] += 0.1
+            feed(rec, visits, ts[0], frame, (1, box_at(-2 + min(ts[0] * 0.5, 4), 7)))
+            return until()
+        wait_for(step)
+
+    go(night, lambda: rec._writer.view is not None and ts[0] > 10)
+    time.sleep(0.2)
+    with TrackStore(cfg.folder) as s:
+        assert s.tracks(DAY)[0].distance().status == "unconfirmed"
+    go(dawn, lambda: rec._writer.view.confirmed)
+    rec.close()
+    with TrackStore(cfg.folder) as s:
+        (track,) = s.tracks(DAY)
+        assert track.view.id == view.id and track.distance().status == "complete"
+        assert [v.id for v in s.views()] == [view.id]
+        again, verdict = resolve_view(s, "device:0", night)  # the next night
+        assert (again.id, verdict) == (view.id, "same")
+
+
+def test_camera_moved_during_a_run(run_parts, monkeypatch, caplog):
+    cfg, wall, visits = run_parts
+    monkeypatch.setattr(movement, "VIEW_CHECK_SECONDS", 0.05)
+    monkeypatch.setattr(movement, "VIEW_RECHECK_SECONDS", 0.05)
+    big = scene()
+    with TrackStore(cfg.folder, create=True) as s:
+        view = s.add_view("device:0", crop(big))
+        s.calibrate(view.id, RECT, 3, 4)
+    rec = MovementRecorder(cfg, "device:0", wall)
+    for i in range(30):
+        feed(rec, visits, i * 0.1, crop(big), (1, box_at(0, 7)))
+    wait_for(lambda: rec._writer.view is not None)
+    i = 100
+
+    def step():
+        nonlocal i
+        i += 1
+        feed(rec, visits, i * 0.1, crop(big))
+        return rec._writer._last_look_at > T0.timestamp() + 10  # checked again: still in place
+    wait_for(step)
+    i += 100
+
+    def step():
+        nonlocal i
+        i += 1
+        feed(rec, visits, i * 0.1, crop(big, dx=80), (2, box_at(0, 7)))
+        return rec._writer.view.id != view.id
+    wait_for(step)
+    for j in range(i + 80, i + 90):
+        feed(rec, visits, j * 0.1, crop(big, dx=80), (3, box_at(0, 7)))
+    rec.close()
+    assert "camera moved during this run" in caplog.text
+    with TrackStore(cfg.folder) as s:
+        status = {t.track_id: t.distance().status for t in s.tracks(DAY)}
+        assert status == {1: "complete", 2: "unconfirmed", 3: "unknown"}
+
+
+def test_shortest_visit_is_saved(run_parts):
+    """Confirmed by its last check, which comes too soon to be a regular sample."""
+    cfg, wall, visits = run_parts
+    rec = MovementRecorder(cfg, "device:0", wall)
+    for i in range(30):
+        feed(rec, visits, i * 0.095, crop(scene()), *([(1, box_at(0, 7))] if 10 <= i < 13 else []))
+    visits.close_all()
+    rec.close()
+    with TrackStore(cfg.folder) as s:
+        (track,) = s.tracks(DAY)
+        assert len(track.t) == 2 and track.start.timestamp() == pytest.approx(track.t[0], abs=0.01)
+
+
+def test_background_is_refreshed_each_run_without_people(run_parts):
+    cfg, wall, _ = run_parts
+    frame = crop(scene())
+    busy = frame.copy()
+    busy[200:700, 500:700] = 0
+
+    def run(picture, *boxes):
+        visits = VisitTracker(EventLog(cfg.folder.parent / "ev"), wall, thumbs_dir=lambda d: cfg.folder.parent / "th")
+        rec = MovementRecorder(cfg, "device:0", wall)
+        for i in range(30):
+            feed(rec, visits, i * 0.1, picture, *boxes)
+        rec.close()
+        with TrackStore(cfg.folder) as s:
+            return cv2.imread(str(s.views()[-1].background)).astype(int)
+
+    assert np.abs(run(busy, (1, box_at(0, 7))) - busy).mean() < 5
+    assert np.abs(run(frame) - frame).mean() < 5
+    changed = frame.copy()
+    changed[600:, :300] = 255  # a new doormat
+    assert np.abs(run(changed) - changed).mean() < 5
+    assert np.abs(run(at_night(frame)) - changed).mean() < 5  # a dark one doesn't replace it
+
+
+def test_memory_is_capped_while_the_database_cannot_open(run_parts, monkeypatch, caplog):
+    cfg, *_ = run_parts
+    monkeypatch.setattr(movement, "MAX_PENDING_POINTS", 100)
+    cfg.folder.mkdir()
+    (cfg.folder / tracks.DB_NAME).write_text("not a database" * 100)
+    writer = movement._Writer(cfg, "device:0", False)
+    for i in range(30):
+        writer.add("v", 1, 0.0, [(i * 10 + j, 0.5, 0.5, True) for j in range(10)])
+    assert sum(len(v.points) for v in writer._pending.values()) == 100
+    writer.close()
+    assert "memory is full" in caplog.text
+
+
+def test_recorder_deletes_old_tracks_but_not_its_own_view(run_parts, monkeypatch):
+    cfg, wall, visits = run_parts
+    cfg.retention_days = 1
+    monkeypatch.setattr(movement, "PRUNE_SECONDS", 0.0)  # at every flush
+    now = time.time()
+    with TrackStore(cfg.folder, create=True) as s:
+        view = s.add_view("device:0", crop(scene()), now=now - 5 * 86400)
+        s.add(view.id, [walk("old", datetime.now().astimezone() - timedelta(days=3))])
+    wall = WallClock(live=False)  # today
+    visits = VisitTracker(EventLog(cfg.folder.parent / "ev"), wall, thumbs_dir=lambda d: cfg.folder.parent / "th")
+    rec = MovementRecorder(cfg, "device:0", wall)
+    for i in range(20):
+        feed(rec, visits, i * 0.1, crop(scene()), (1, box_at(0, 7)))
+    wait_for(lambda: rec._writer.view is not None)
+    with TrackStore(cfg.folder) as s:
+        s.add_view("device:0", crop(scene(3)), now=now + 60)  # e.g. yardwatch-calibrate --new-view
+    time.sleep(0.3)
+    for i in range(20, 40):
+        feed(rec, visits, i * 0.1, crop(scene()), (1, box_at(0, 7)))
+    rec.close()
+    with TrackStore(cfg.folder) as s:
+        assert s.track("old") is None
+        (track,) = s.tracks(date.today() - timedelta(days=1), date.today())
+        assert track.view.id == view.id and len(track.t) == 20
+
+
+def test_view_deleted_by_another_program_is_found_again(run_parts):
+    cfg, wall, visits = run_parts
+    rec = MovementRecorder(cfg, "device:0", wall)
+    frame = crop(scene())
+    for i in range(20):
+        feed(rec, visits, i * 0.1, frame)
+    wait_for(lambda: rec._writer.view is not None)
+    with TrackStore(cfg.folder) as s:
+        s._db.execute("DELETE FROM views")
+    for i in range(20, 60):
+        feed(rec, visits, i * 0.1, frame, (1, box_at(0, 7)))
+        time.sleep(0.01)
+    rec.close()
+    with TrackStore(cfg.folder) as s:
+        assert len(s.tracks(DAY)[0].t) == 20
 
 
 def test_failures_never_reach_the_loop(run_parts, caplog):
@@ -514,6 +818,22 @@ def test_calibrate_by_clicking(site, window, capsys):
     assert "4 x 3 m" in capsys.readouterr().out
 
 
+def test_owner_confirms_that_the_camera_did_not_move(site, window, capsys):
+    cfg = load_config(site)
+    with TrackStore(cfg.movement.folder, create=True) as s:
+        view = s.add_view(f"file:{cfg.source}", np.zeros((H, W, 3), np.uint8))
+        s.calibrate(view.id, RECT, 3, 4)
+        unsure, verdict = resolve_view(s, f"file:{cfg.source}", crop(scene()))
+        assert verdict == "unsure"
+        s.add(unsure.id, [walk("u")])
+        assert s.distance("u").status == "unconfirmed"
+    assert calibrate.main(["--config", str(site), "--list"]) == 0
+    assert "unconfirmed: is it view 1?" in capsys.readouterr().out
+    assert calibrate.main(["--config", str(site), "--not-moved"]) == 0
+    with TrackStore(cfg.movement.folder) as s:
+        assert s.distance("u").status == "complete" and len(s.views()) == 1
+
+
 def test_crossed_corners_cannot_be_saved(site, window):
     steps, _ = window
     steps += [CLICKS[0], CLICKS[2], CLICKS[1], CLICKS[3], "s", "q"]
@@ -572,6 +892,13 @@ def test_heat_is_time_spent():
 def test_map_without_data(site, capsys):
     assert movement_map.main(["--config", str(site)]) == 0
     assert "No movement recorded yet" in capsys.readouterr().out
+
+
+def test_map_with_a_broken_database_gives_a_clear_message(recorded, capsys):
+    (load_config(recorded).movement.folder / tracks.DB_NAME).write_text("not a database" * 100)
+    assert movement_map.main(["--config", str(recorded)]) == 1
+    assert "can't read" in capsys.readouterr().err
+    assert calibrate.main(["--config", str(recorded), "--list"]) == 1
 
 
 def test_report_shows_distance_only_when_known(recorded, capsys):
@@ -642,7 +969,15 @@ def test_run_on_video_records_a_walk_of_known_length(tmp_path, monkeypatch):
         assert found and all(t.view.id == view.id for t in found)  # recognised as the same view
         longest = max(found, key=lambda t: len(t.t))
         assert longest.distance().metres == pytest.approx(6, abs=0.6)
+        assert longest.t[-1] - longest.t[0] > 5  # up to the end: closing flushes the rest
     trail = sv.ColorPalette.DEFAULT.by_idx(longest.track_id).as_bgr()
     feet = 200 + ph
     behind = shown[65][feet - 15:feet + 10, 400:700]  # the person is at about 830 px by now
     assert (behind == trail).all(axis=2).any(axis=0).mean() > 0.8
+
+    # The same as a walk test: recorded, but kept apart from real movement.
+    time.sleep(1)  # visit IDs are per second
+    assert run(cfg, show=False, mute=True, stop=threading.Event(), no_record=True, walk_test=True) == 0
+    with TrackStore(cfg.movement.folder) as s:
+        everything = s.tracks(date.today(), include_test=True)
+        assert len(s.tracks(date.today())) == len(found) and len(everything) > len(found)

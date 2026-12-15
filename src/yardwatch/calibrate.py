@@ -2,6 +2,7 @@
 
     uv run yardwatch-calibrate --width 2.4 --length 5    click its corners on a camera frame
     uv run yardwatch-calibrate --new-view                the camera moved: start afresh
+    uv run yardwatch-calibrate --not-moved               it did not: confirm "unconfirmed" distances
     uv run yardwatch-calibrate --list                    camera views and their calibrations
 
 Click the four corners in order around the rectangle. The side from corner 1 to
@@ -16,6 +17,7 @@ s           save               q / Esc          quit without saving
 from __future__ import annotations
 
 import argparse
+import sqlite3
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -25,9 +27,9 @@ import numpy as np
 
 from .config import load_config
 from .floor import FloorPlane
-from .movement import resolve_view
 from .source import grab_single_frame, parse_source
 from .tracks import TrackStore
+from .views import MOVED_AWAY, SAME, confirm_view, resolve_view
 from .zone import to_normalized
 
 WINDOW = "yardwatch floor calibration"
@@ -144,9 +146,33 @@ def _list(folder: Path) -> int:
         with TrackStore(folder) as store:
             for v in store.views():
                 size = f"{v.plane.width_m:g} x {v.plane.length_m:g} m" if v.plane else "not calibrated"
-                print(f"view {v.id}  since {datetime.fromtimestamp(v.created_at):%Y-%m-%d %H:%M}  {size:<16} {v.source}")
+                note = "" if v.confirmed else f"  (unconfirmed: is it view {v.assumed_view}?)"
+                print(f"view {v.id}  since {datetime.fromtimestamp(v.created_at):%Y-%m-%d %H:%M}  "
+                      f"{size:<16} {v.source}{note}")
     except FileNotFoundError:
         print("No camera views yet.")
+    except (sqlite3.Error, RuntimeError) as e:
+        print(f"Error: can't read the movement database: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _not_moved(folder: Path, source: str, frame: np.ndarray) -> int:
+    """The owner says the camera is where it was: confirm the view it shows now."""
+    with TrackStore(folder) as store:
+        if not store.views(source):
+            print("Nothing recorded from this camera yet.")
+            return 1
+        view, verdict = resolve_view(store, source, frame)
+        if verdict == MOVED_AWAY:
+            print(f"The picture doesn't match the earlier ones, so the camera did move. It is now view {view.id}; "
+                  "run yardwatch-calibrate to measure distances in it.", file=sys.stderr)
+            return 1
+        if view.confirmed:
+            print(f"This is view {view.id}, and nothing about it was unconfirmed.")
+        else:
+            view = confirm_view(store, view, view.assumed_view)
+            print(f"Confirmed: this is view {view.id}. It will be recognised in this light from now on.")
     return 0
 
 
@@ -156,8 +182,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--config", type=Path, default=Path("config.yaml"))
     p.add_argument("--width", type=float, help="metres from corner 1 to corner 2 (asked if left out)")
     p.add_argument("--length", type=float, help="metres from corner 2 to corner 3 (asked if left out)")
-    p.add_argument("--new-view", action="store_true",
-                   help="the camera has moved: leave earlier tracks and their calibration alone")
+    moved = p.add_mutually_exclusive_group()
+    moved.add_argument("--new-view", action="store_true",
+                       help="the camera has moved: leave earlier tracks and their calibration alone")
+    moved.add_argument("--not-moved", action="store_true",
+                       help="the camera has not moved: confirm distances marked as unconfirmed, and exit")
     p.add_argument("--list", action="store_true", help="list camera views and exit")
     p.add_argument("--source", help="override source (device index, rtsp:// URL, or video file)")
     args = p.parse_args(argv)
@@ -174,6 +203,8 @@ def main(argv: list[str] | None = None) -> int:
     spec = parse_source(cfg.source)
     try:
         frame = grab_single_frame(spec, cfg.capture)
+        if args.not_moved:
+            return _not_moved(cfg.movement.folder, spec.describe(), frame)
         width = args.width if args.width is not None else _ask_metres("Width (corner 1 to 2)")
         length = args.length if args.length is not None else _ask_metres("Length (corner 2 to 3)")
         picked = pick_rectangle(frame, width, length)
@@ -182,15 +213,13 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         with TrackStore(cfg.movement.folder, create=True) as store:
             view, verdict = resolve_view(store, spec.describe(), frame, force_new=args.new_view)
-            if verdict == "unsure":
-                # Earlier tracks may be from another position; measuring them would be a guess.
-                view, verdict = store.add_view(spec.describe(), frame), "new"
+            # An unconfirmed view gets a calibration of its own here, and so stands by itself.
             store.calibrate(view.id, *picked)
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
     print(f"Saved the calibration for view {view.id}.")
-    if verdict == "same":
+    if verdict == SAME:
         print("It also applies to the tracks already recorded from this camera position.")
     else:
         print("This is a new camera view. If yardwatch is running, restart it to use it.")

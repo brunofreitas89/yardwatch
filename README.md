@@ -364,8 +364,9 @@ is running:
   in metres where known
 
 A visit belongs to the day it started on. Walk tests are left out unless you add
-`--include-tests`. The picture behind the lines is saved at the start of a run,
-without people if possible; use your own with `--background photo.jpg`.
+`--include-tests`. The picture behind the lines is renewed each run, as soon as
+nobody has been in view for a second (a dark picture doesn't replace a bright
+one). Use your own with `--background photo.jpg`.
 
 ### Metres: calibrate the floor
 
@@ -387,42 +388,68 @@ right, press `s`. `u` undoes a corner, `x` swaps the two sides, `r` starts over,
   `uv run yardwatch-map --include-tests`.
 - It also applies to tracks already recorded from the same camera position.
 
-**Distances are never guessed.** Without a calibration they are "unknown". Spots
-where a small error in the picture means more than a metre on the ground (far
-away, near the horizon) are left out, and the distance then reads "at least 12 m".
+**Distances are never guessed.** They read:
+
+| In the report | Meaning |
+|---|---|
+| `12 m` | measured |
+| `at least 12 m` | part of the walk couldn't be measured: too far away, near the horizon, feet out of the picture, or out of sight for a while |
+| `12 m (unconfirmed)` | the camera may have moved since it was calibrated, so this may be wrong; see below |
+| `unknown` | not calibrated, or nothing could be measured |
+
+A total is only as good as its worst visit: one "at least" makes it "at least".
 
 ### If the camera moves
 
 Old paths and measurements don't fit a moved camera, so everything is kept per
-**view**: one source in one position. At the start of each run, yardwatch
-compares the picture with the views it knows:
+**view**: one source in one position. At the start of each run and every 5
+minutes, yardwatch compares the picture with the views it knows:
 
-- Same position: it carries on with that view and its calibration. This also
+- **Same position:** it carries on with that view and its calibration. This also
   works if the camera was nudged back to an earlier position.
-- Moved: it logs a warning and starts a new view, uncalibrated until you run
+- **Moved:** it logs a warning and starts a new view, uncalibrated until you run
   `yardwatch-calibrate` again. `yardwatch-map` draws each view separately.
-- Can't tell (night against day, or pointing somewhere else entirely): it
-  assumes nothing changed, and logs a warning if that view is calibrated. If the
-  camera did move, run `uv run yardwatch-calibrate --new-view`.
+- **Can't tell:** usually the first time it starts in the dark. It borrows the
+  calibration, marks distances "(unconfirmed)", and logs a warning.
 
-The check only happens at the start, so **restart yardwatch after moving the
-camera**. `uv run yardwatch-calibrate --list` shows the views.
+Night is sorted out by itself if one run lasts from day into night or from night
+into day: yardwatch then learns what the view looks like in the dark, confirms
+the distances of that run, and recognises the view the next night. If you only
+ever run it at night, tell it once:
+
+```bash
+uv run yardwatch-calibrate --not-moved      # the camera is where it was
+uv run yardwatch-calibrate --new-view       # it moved: calibrate again
+uv run yardwatch-calibrate --list           # show the views
+```
+
+If the camera moves during a run, visits since the last check stay unconfirmed.
+Very small shifts (under 1.5% of the picture width) count as not moved. To
+recognise a view, only image features are stored, not extra pictures.
 
 ### Accuracy and limits
 
-- **Standing still counts as 0 m**, or close to it far from the camera. The box around a person wobbles, so
-  positions are averaged over about a second, and a move only counts from 40 cm
-  (more at a distance). In simulated tests, straight walks came out within 12%.
-  Sharp turns are cut short: pacing up and down reads 10–20% low.
+- **Standing still counts as 0 m.** The box around a person wobbles, so a move
+  only counts if it's at least 40 cm on the ground and 4% of the picture height.
+  Towards or away from a camera 3 m up, 4% is about 1 m at a distance of 10 m.
+  In simulations of 10 minutes standing still, a wobble of up to 4 pixels (at
+  720p) gave 0 m. A wobble of 6 pixels gave up to 10 m at 8 m from the camera,
+  and 30 m at 14 m.
+- **Walking** (simulated, 1.3 m/s): straight walks came out within 12%. Turns are
+  cut a little short, so pacing up and down reads low: about 3% for 5 m each way,
+  6% for 3 m, 10% for 2 m and 30% for 1 m. Tight circles (1 m radius) read 17%
+  low. These aren't marked as "at least". Real cameras may do worse.
 - **Feet cut off by the edge of the picture:** those positions are marked and
   not used in paths, heatmaps or distances.
 - **Feet hidden behind something** (a car, a hedge, another person): yardwatch
   can't tell. The bottom of the box is then too high, so the person seems to
   stand further away than they do. Sudden jumps are not counted as walking, but
-  smaller ones are. Aim the camera so the ground is visible.
+  smaller ones are, without a warning. Aim the camera so the ground is visible.
 - **Sloped or stepped ground** isn't the flat floor you calibrated, so metres
   are off there. So are those of someone jumping or climbing.
 - If the tracker swaps two people, their paths swap too.
+- If two yardwatch runs start in the same second, they can give a visit the same
+  ID. Only the first one's path is kept, and its distance reads "unknown".
 
 ### Privacy and deleting
 
@@ -445,7 +472,8 @@ from yardwatch.tracks import TrackStore
 
 with TrackStore(Path("movement")) as store:
     for track in store.tracks(date(2026, 12, 15)):
-        print(track.visit_id, track.start, track.distance().describe())
+        d = track.distance()  # d.status: complete, partial, unconfirmed or unknown
+        print(track.visit_id, track.start, d.status, d.metres, d.describe())
     print(store.total_distance(["v20261215-140201-3", "v20261215-181010-9"]).metres)
 ```
 
@@ -536,7 +564,8 @@ src/yardwatch/
   zone.py                   named areas → sv.PolygonZone (BOTTOM_CENTER)
   visits.py                 track IDs → visits, paths, thumbnails, events
   events.py                 JSONL activity log
-  movement.py               records positions, live trails, recognises camera views
+  movement.py               records positions, live trails
+  views.py                  recognises whether the camera still points the same way
   tracks.py                 movement database and its Python API
   floor.py                  feet position, floor calibration maths, distance walked
   calibrate.py              floor calibration window (yardwatch-calibrate)

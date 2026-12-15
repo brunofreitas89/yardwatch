@@ -15,6 +15,7 @@ import argparse
 import csv
 import json
 import math
+import sqlite3
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -26,7 +27,7 @@ import supervision as sv
 from .config import load_config
 from .floor import split_gaps, smooth, total
 from .report import _parse_day
-from .tracks import Track, TrackStore, View
+from .tracks import DB_NAME, Track, TrackStore, View
 
 HEAT_BLUR = 0.012  # fraction of the picture width, about half a person's width
 MAX_LABELS = 15  # more names than this would only cover the picture
@@ -129,18 +130,20 @@ def export_tracks(path: Path, tracks: list[Track]) -> None:
                     "visit": track.visit_id, "track": track.track_id, "view": track.view.id, "test": track.test,
                     "start": track.start.isoformat(timespec="seconds"), "end": track.end.isoformat(timespec="seconds"),
                     "distance_m": None if distance.metres is None else round(distance.metres, 2),
-                    "distance_complete": distance.complete,
+                    "distance_status": distance.status, "distance_partial": distance.partial,
+                    "position_confirmed": track.view.confirmed,
                     "points": [point(track, i, metres) for i in range(len(track.t))],
                 })
             json.dump(out, f, indent=1)
             return
-        writer = csv.DictWriter(f, ["visit", "view", "test", "time", "x", "y", "feet_visible", "x_m", "y_m"])
+        writer = csv.DictWriter(f, ["visit", "view", "test", "time", "x", "y", "feet_visible", "x_m", "y_m",
+                                    "position_confirmed"])
         writer.writeheader()
         for track in tracks:
             metres = track.metres()
             for i in range(len(track.t)):
                 writer.writerow({"visit": track.visit_id, "view": track.view.id, "test": track.test,
-                                 **point(track, i, metres)})
+                                 **point(track, i, metres), "position_confirmed": track.view.confirmed})
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -180,6 +183,9 @@ def main(argv: list[str] | None = None) -> int:
                 caption += f", {walked.describe()} walked"
             print(f"View {view.id} ({view.source}): {visits}, distance walked: {walked.describe()}"
                   + ("" if view.plane else " (run yardwatch-calibrate to measure it)"))
+            if not view.confirmed:
+                print(f"  Not certain that this is view {view.assumed_view}: the camera may have moved. "
+                      "See 'If the camera moves' in the README.")
             for kind, render in (("paths", render_paths), ("heatmap", render_heatmap)):
                 path = out / f"{kind}-{period}-view{view.id}.png"
                 if not cv2.imwrite(str(path), render(background, mine, caption)):
@@ -192,6 +198,9 @@ def main(argv: list[str] | None = None) -> int:
     except FileNotFoundError as e:
         print(str(e).capitalize())
         return 0
+    except sqlite3.Error as e:
+        print(f"Error: can't read {cfg.movement.folder / DB_NAME}: {e}", file=sys.stderr)
+        return 1
     except (OSError, ValueError, RuntimeError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1

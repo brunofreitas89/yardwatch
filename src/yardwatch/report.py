@@ -31,7 +31,8 @@ LEGEND = """\
   ones marked ALARM sound the siren). "-" means they stayed outside all named areas.
 - **Alarm**: yes if the person was in an alarm area while the siren was sounding.
 - **Walked**: metres walked on the floor, shown once the floor is calibrated. "at least" means part
-  of the walk was out of measuring range; "unknown" means it couldn't be measured.
+  of the walk was out of measuring range; "unknown" means it couldn't be measured;
+  "(unconfirmed)" means the camera may have moved since it was calibrated, so it may be wrong.
 - **Clip**: video (with audio when available) covering the visit, including a few seconds before
   and after. One clip can contain several visits.
 - **Monitoring**: periods when the system was running. Nothing is recorded outside them.
