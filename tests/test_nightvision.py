@@ -216,9 +216,9 @@ def test_app_shows_enhanced_but_keeps_the_original_as_evidence(tmp_path, monkeyp
     monkeypatch.setattr(detector, "PersonDetector", FakeDetector)
     real_draw = annotate.FrameAnnotator.draw
 
-    def draw(self, frame, *a):
+    def draw(self, frame, *a, **k):
         drawn.append((frame, a[-1]))
-        return real_draw(self, frame, *a)
+        return real_draw(self, frame, *a, **k)
 
     monkeypatch.setattr(annotate.FrameAnnotator, "draw", draw)
     real_crop = visits.VisitTracker._keep_best_crop
