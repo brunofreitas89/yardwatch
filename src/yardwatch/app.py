@@ -72,15 +72,15 @@ class _FpsMeter:
         self.inferences = 0
         self.infer_time = 0.0
 
-    def maybe_log(self, state: State) -> None:
+    def maybe_log(self, state: State, night: str = "off") -> None:
         now = time.monotonic()
         elapsed = now - self._t0
         if elapsed < self.interval:
             return
         avg_ms = 1000 * self.infer_time / self.inferences if self.inferences else 0.0
         log.info(
-            "stats frame_fps=%.1f inference_fps=%.1f avg_inference_ms=%.1f state=%s",
-            self.frames / elapsed, self.inferences / elapsed, avg_ms, state.value,
+            "stats frame_fps=%.1f inference_fps=%.1f avg_inference_ms=%.1f state=%s night_vision=%s",
+            self.frames / elapsed, self.inferences / elapsed, avg_ms, state.value, night,
         )
         self._t0, self.frames, self.inferences, self.infer_time = now, 0, 0, 0.0
 
@@ -118,6 +118,7 @@ def run(
     from .detector import PersonDetector
     from .events import EventLog, WallClock
     from .movement import MovementRecorder
+    from .nightvision import NightVision
     from .recorder import ClipManager, prune_recordings
     from .visits import VisitTracker
 
@@ -136,6 +137,7 @@ def run(
     alarm = build_alarm(cfg, mute, walk_test)
     detector = PersonDetector(cfg.model.path, cfg.model.confidence, cfg.model.imgsz, cfg.model.device)
     annotator = FrameAnnotator()
+    night = NightVision(cfg.night_vision)
     recorder = build_recorder(cfg, spec, no_record)
     source = open_source(spec, cfg.capture, on_frame=recorder.feed if recorder.live else None)
 
@@ -241,10 +243,12 @@ def run(
             wh = frame.wh
 
             due = last_inferred is None or frame.index - last_inferred >= cfg.model.inference_every_n_frames
+            # Recording, snapshots and thumbnails keep using frame.image as the camera saw it.
+            view = night.view(frame.image, ts, detecting=due, showing=show)
             if due:
                 last_inferred = frame.index
                 t0 = time.perf_counter()
-                detections = detector.detect(frame.image)
+                detections = detector.detect(view.detect)
                 meter.infer_time += time.perf_counter() - t0
                 meter.inferences += 1
                 follow_arming(ts)  # after the slow part, so a disarm isn't a check late
@@ -312,11 +316,12 @@ def run(
             if show:
                 import cv2
 
-                if annotated is None:
+                if annotated is None or view.show is not frame.image:
                     annotated = annotator.draw(
-                        frame.image, detections, in_zone, areas.polygons(wh), machine.state,
+                        view.show, detections, in_zone, areas.polygons(wh), machine.state,
                         f"in alarm area: {int(in_zone.sum())}  hits: {machine.hits}  "
-                        f"visits: {len(visits.active())}" + ("  REC" if clips.current_id else ""),
+                        f"visits: {len(visits.active())}" + ("  REC" if clips.current_id else "")
+                        + (f"  {night.status}" if night.status else ""),
                         armed=arm.armed,
                     )
                 draw_arm_state(annotated, arm)
@@ -339,7 +344,7 @@ def run(
                 log.info("walk test complete")
                 break
 
-            meter.maybe_log(machine.state)
+            meter.maybe_log(machine.state, night.log_mode)
             if time.monotonic() - last_retention > 3600:
                 last_retention = time.monotonic()
                 prune_recordings(cfg.recording.folder, cfg.recording.retention_days, cfg.recording.max_total_gb)

@@ -180,6 +180,30 @@ class LoggingConfig(_Strict):
     fps_log_interval_seconds: float = Field(30.0, gt=0)
 
 
+class NightVisionConfig(_Strict):
+    # auto = on when the picture is dark, off again when it's bright.
+    mode: Literal["auto", "on", "off"] = "auto"
+    # Also give the enhanced picture to the person detector, not just the preview.
+    enhance_detection: bool = True
+    # Average picture brightness, 0 (black) to 255. The gap between the two, and
+    # the hold time, stop it flickering on and off at dusk.
+    dark_below: float = Field(45.0, ge=0, le=255)
+    bright_above: float = Field(60.0, ge=0, le=255)
+    hold_seconds: float = Field(5.0, ge=0)
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _yaml_bool(cls, v: object) -> object:
+        # Some YAML tools turn a bare on/off into true/false.
+        return {True: "on", False: "off"}[v] if isinstance(v, bool) else v
+
+    @model_validator(mode="after")
+    def _check_gap(self) -> "NightVisionConfig":
+        if self.bright_above <= self.dark_below:
+            raise ValueError("night_vision.bright_above must be higher than dark_below")
+        return self
+
+
 class AppConfig(_Strict):
     # Device index (0), rtsp:// URL, or a video file path.
     source: int | str = 0
@@ -196,6 +220,7 @@ class AppConfig(_Strict):
     events: EventsConfig = EventsConfig()
     arming: ArmingConfig = ArmingConfig()
     movement: MovementConfig = MovementConfig()
+    night_vision: NightVisionConfig = NightVisionConfig()
 
     @field_validator("areas")
     @classmethod

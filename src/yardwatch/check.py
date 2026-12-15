@@ -158,11 +158,27 @@ def check_config(config_path: Path, cfg: AppConfig) -> Result:
     return Result(PASS, desc)
 
 
+def too_dark(frame) -> str:
+    """Warning text if people are likely to be missed in this light, else ""."""
+    from .nightvision import TOO_DARK, brightness
+
+    level = brightness(frame)
+    if level >= TOO_DARK:
+        return ""
+    return f"too dark for reliable person detection (brightness {level:.0f} of 255)"
+
+
+DARK_HINT = ("People may be missed in this light. Night vision only brightens the picture; what fixes it is\n"
+             "more light on the yard, or an infrared camera (see Night vision in the README)")
+
+
 def check_camera(spec: SourceSpec, cfg: AppConfig) -> Result:
     if spec.kind == "file":
         cap = open_capture(spec, cfg.capture)
-        ok = cap.isOpened() and cap.read()[0]
+        ok, frame = cap.read() if cap.isOpened() else (False, None)
         cap.release()
+        if ok and (dark := too_dark(frame)):
+            return Result(WARN, f"video file opens: {spec.describe()}, but it starts {dark}", DARK_HINT)
         return Result(PASS, f"video file opens: {spec.describe()}") if ok else \
             Result(FAIL, f"cannot read video file {spec.describe()}")
     cap = open_capture(spec, cfg.capture)
@@ -190,6 +206,8 @@ def check_camera(spec: SourceSpec, cfg: AppConfig) -> Result:
         if brightness < 8:
             return Result(WARN, detail + ", but the picture is black",
                           "Lens covered, too dark, or camera access was just granted (run again)")
+        if dark := too_dark(frame):
+            return Result(WARN, f"{detail}, but the picture is {dark}", DARK_HINT)
         if fps < 10:
             return Result(WARN, detail, "Low frame rate; check lighting (cameras slow down in the dark) "
                           "or the camera connection")
