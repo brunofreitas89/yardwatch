@@ -31,7 +31,7 @@ LEGEND = """\
   "no (disarmed)" means they were in an alarm area while the owner had the siren switched off:
   that is expected, not a missed alarm.
 - **Armed / Disarmed**: when the siren was on or off, and why ("default" = nobody changed it,
-  "manual" = switched by hand). Everything else keeps working while disarmed.
+  "schedule" = the owner's timetable, "manual" = switched by hand). Everything else keeps working while disarmed.
 - **Clip**: video (with audio when available) covering the visit, including a few seconds before
   and after. One clip can contain several visits.
 - **Monitoring**: periods when the system was running. Nothing is recorded outside them.

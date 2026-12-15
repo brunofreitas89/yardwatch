@@ -416,15 +416,24 @@ def check_readiness(cfg: AppConfig) -> Result:
 
 def check_armed(cfg: AppConfig) -> Result:
     from .arming import MANUAL, UNREADABLE, Arming
+    from .schedule import Schedule
 
-    state = Arming(cfg.arming.state_file).at(datetime.now())
+    state = Arming(cfg.arming.state_file, Schedule(cfg.arming.schedule)).at(datetime.now())
     if state.cause == UNREADABLE:
         return Result(WARN, f"{state.describe()}: {cfg.arming.state_file}",
                       "Run `uv run yardwatch-alarm arm` (or disarm) to replace it")
+    detail = state.describe()
+    if state.until:
+        detail += (f"; next change {datetime.fromtimestamp(state.until):%a %d %b %H:%M}, "
+                   f"{'disarmed' if state.armed else 'armed'} by the schedule")
+    elif cfg.arming.schedule:
+        detail += "; the schedule has no upcoming change"
+    else:
+        detail += "; no schedule"
     if state.cause == MANUAL and not state.armed:
-        return Result(WARN, state.describe() + ": the siren won't sound",
+        return Result(WARN, detail + ". The siren won't sound",
                       "Switch it on with `uv run yardwatch-alarm arm`")
-    return Result(PASS, state.describe())
+    return Result(PASS, detail)
 
 
 # -- main ------------------------------------------------------------------------

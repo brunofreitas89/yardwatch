@@ -125,7 +125,32 @@ class AlarmConfig(_Strict):
         return self
 
 
+DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
+class ScheduleRange(_Strict):
+    """Armed from `from` to `to`, local time. Past midnight if `to` is earlier."""
+
+    from_: str = Field(alias="from", pattern=r"^([01]?\d|2[0-3]):[0-5]\d$")
+    to: str = Field(pattern=r"^(([01]?\d|2[0-3]):[0-5]\d|24:00)$")
+    # Days the range starts on. Left out = every day.
+    days: list[Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]] = Field(list(DAYS), min_length=1)
+
+    @field_validator("days", mode="before")
+    @classmethod
+    def _lowercase(cls, v):
+        return [d.lower() if isinstance(d, str) else d for d in v] if isinstance(v, list) else v
+
+    @model_validator(mode="after")
+    def _not_empty(self) -> "ScheduleRange":
+        if self.from_.zfill(5) == self.to.zfill(5):
+            raise ValueError('a range can\'t start and end at the same time; for a whole day use "00:00" to "24:00"')
+        return self
+
+
 class ArmingConfig(_Strict):
+    # Armed inside these ranges, disarmed outside them. Empty = always armed.
+    schedule: list[ScheduleRange] = Field(default_factory=list)
     # Remembers an arm/disarm made by hand (see arming.py).
     state_file: Path = Path("state/arming.json")
 

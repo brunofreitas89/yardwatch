@@ -18,6 +18,7 @@ from .alarm import AfplayAlarm, Alarm, AlarmEvent, ChirpAlarm, CompositeAlarm, L
 from .arming import WALK_TEST, Arming, ArmState
 from .config import AppConfig, load_config
 from .logging_setup import setup_logging
+from .schedule import Schedule
 from .source import open_source, parse_source
 from .state import State, TriggerStateMachine
 from .zone import AreaSet
@@ -50,12 +51,17 @@ def build_alarm(cfg: AppConfig, mute: bool, walk_test: bool = False) -> Alarm:
     return CompositeAlarm(sinks)
 
 
-def build_arming(cfg: AppConfig, live: bool, walk_test: bool) -> Arming:
+def build_arming(cfg: AppConfig, live: bool, walk_test: bool, video_start: datetime | None = None) -> Arming:
     if walk_test:  # always tests the alarm, even when disarmed
         return Arming(fixed=ArmState(True, WALK_TEST))
-    if not live:  # a test on a video must not read or change the real system's state
-        return Arming()
-    return Arming(cfg.arming.state_file)
+    schedule = Schedule(cfg.arming.schedule)
+    if not live:
+        # A test on a video must not read or change the real system's state, nor give
+        # different results by time of day: the schedule needs a stated start time.
+        if schedule and video_start is None:
+            log.info("video file: the schedule is ignored; use --video-start to test it")
+        return Arming(schedule=schedule if video_start else None)
+    return Arming(cfg.arming.state_file, schedule)
 
 
 class _FpsMeter:
@@ -105,6 +111,7 @@ def run(
     stop: threading.Event,
     no_record: bool = False,
     walk_test: bool = False,
+    video_start: datetime | None = None,
 ) -> int:
     # Imported here so `--help` and config errors don't wait for torch to load.
     from .annotate import FrameAnnotator, draw_arm_state, save_snapshot
@@ -119,6 +126,8 @@ def run(
             "No alarm area configured. Draw one with: uv run yardwatch-zone --area yard --alarm"
         )
     spec = parse_source(cfg.source)
+    if video_start is not None and spec.kind != "file":
+        raise ValueError("--video-start only works with a video file source")
     # Walk test: chirp instead of siren; clips, thumbnails and snapshots go to
     # tests/ folders; events are marked "test": true so reports skip them.
     clips_folder = cfg.recording.folder / "tests" if walk_test else cfg.recording.folder
@@ -133,7 +142,7 @@ def run(
     # live sources use the wall clock.
     video_clock = [0.0]
     clock = time.monotonic if source.is_live else (lambda: video_clock[0])
-    wall = WallClock(live=source.is_live)
+    wall = WallClock(live=source.is_live, start=video_start)
     events = EventLog(cfg.events.folder, extra={"test": True} if walk_test else None, keep=walk_test)
     clips = ClipManager(recorder, cfg.recording, wall, events, clips_folder)
     visits = VisitTracker(
@@ -152,7 +161,7 @@ def run(
         max_alarm_seconds=cfg.alarm.max_duration_seconds or None,
         clock=clock,
     )
-    arming = build_arming(cfg, source.is_live, walk_test)
+    arming = build_arming(cfg, source.is_live, walk_test, video_start)
     arm = arming.at(wall(clock()))
     visits.armed = arm.armed
     arm_day = wall(clock()).date()
@@ -404,6 +413,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--walk-test", action="store_true",
                    help="end-to-end test: walk into the yard; chirp instead of siren, "
                         "results kept apart from real events, stops after one alarm")
+    p.add_argument("--video-start", type=datetime.fromisoformat, metavar='"YYYY-MM-DD HH:MM"',
+                   help="video files only: pretend the video starts then, to test the schedule")
     check.add_argument("--no-check", action="store_true",
                        help="skip the area check that --show starts with")
     return p.parse_args(argv)
@@ -455,7 +466,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         return run(cfg, show=show, mute=args.mute, stop=stop,
-                   no_record=args.no_record, walk_test=args.walk_test)
+                   no_record=args.no_record, walk_test=args.walk_test,
+                   video_start=args.video_start)
     except (FileNotFoundError, ValueError, RuntimeError) as e:
         log.error("%s", e)
         return 1
