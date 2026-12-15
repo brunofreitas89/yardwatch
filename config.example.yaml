@@ -109,3 +109,9 @@ recording:
 events:
   # Daily activity logs (JSON lines) used by: uv run yardwatch-report
   folder: events
+
+arming:
+  # Disarmed: the siren never sounds, but people are still detected, recorded and
+  # logged. Switch with `a` in the preview or `uv run yardwatch-alarm disarm`.
+  # A choice made that way is remembered here.
+  state_file: state/arming.json

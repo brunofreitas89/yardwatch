@@ -15,6 +15,7 @@ import numpy as np
 import supervision as sv
 
 from .alarm import AfplayAlarm, Alarm, AlarmEvent, ChirpAlarm, CompositeAlarm, LogAlarm
+from .arming import WALK_TEST, Arming, ArmState
 from .config import AppConfig, load_config
 from .logging_setup import setup_logging
 from .source import open_source, parse_source
@@ -47,6 +48,14 @@ def build_alarm(cfg: AppConfig, mute: bool, walk_test: bool = False) -> Alarm:
         )
     # Future sinks (Telegram, relay siren, ...) get appended here.
     return CompositeAlarm(sinks)
+
+
+def build_arming(cfg: AppConfig, live: bool, walk_test: bool) -> Arming:
+    if walk_test:  # always tests the alarm, even when disarmed
+        return Arming(fixed=ArmState(True, WALK_TEST))
+    if not live:  # a test on a video must not read or change the real system's state
+        return Arming()
+    return Arming(cfg.arming.state_file)
 
 
 class _FpsMeter:
@@ -98,7 +107,7 @@ def run(
     walk_test: bool = False,
 ) -> int:
     # Imported here so `--help` and config errors don't wait for torch to load.
-    from .annotate import FrameAnnotator, save_snapshot
+    from .annotate import FrameAnnotator, draw_arm_state, save_snapshot
     from .detector import PersonDetector
     from .events import EventLog, WallClock
     from .recorder import ClipManager, prune_recordings
@@ -143,6 +152,10 @@ def run(
         max_alarm_seconds=cfg.alarm.max_duration_seconds or None,
         clock=clock,
     )
+    arming = build_arming(cfg, source.is_live, walk_test)
+    arm = arming.at(wall(clock()))
+    visits.armed = arm.armed
+    arm_day = wall(clock()).date()
     prune_recordings(cfg.recording.folder, cfg.recording.retention_days, cfg.recording.max_total_gb)
     last_retention = time.monotonic()
 
@@ -165,7 +178,30 @@ def run(
     events.emit(
         "run_start", wall(clock()), source=spec.describe(), recording=recording_desc,
         areas=[{"name": n, "alarm": a} for n, a in zip(areas.names, areas.alarm_flags)],
+        **arm.fields(),
     )
+    log.log(logging.INFO if arm.armed else logging.WARNING, "alarm is %s", arm.describe())
+
+    def follow_arming(ts: float) -> None:
+        """Apply an arm/disarm made since the last frame."""
+        nonlocal arm, arm_day
+        when = wall(ts)
+        new = arming.at(when)
+        visits.armed = new.armed
+        if new.armed != arm.armed:
+            log.warning("alarm is now %s", new.describe())
+            events.emit("arm_state", when, **new.fields())
+            if not new.armed:
+                alarm.stop()
+            step = machine.reset()
+            if step.previous is State.ALARMING:
+                log.info("siren stopped: disarmed (alarm lasted %.0fs)", machine.alarm_elapsed)
+                events.emit("alarm_end", when, duration_s=round(machine.alarm_elapsed, 1),
+                            reason="disarmed")
+        elif when.date() != arm_day:
+            # Reports read one day's file, so each day starts by saying where it stands.
+            events.emit("arm_state", when, **new.fields(), carried_over=True)
+        arm, arm_day = new, when.date()
 
     meter = _FpsMeter(cfg.logging.fps_log_interval_seconds)
     detections = sv.Detections.empty()
@@ -173,6 +209,10 @@ def run(
     last_inferred = None
     triggers = 0
     last_extend_log = -1e9
+    last_disarmed_log = -1e9
+    last_arm_key = -1e9
+    if source.is_live:
+        arming.watch(on_disarm=alarm.stop)
     try:
         for frame in source.frames(stop):
             ts = frame.timestamp
@@ -187,10 +227,15 @@ def run(
                 detections = detector.detect(frame.image)
                 meter.infer_time += time.perf_counter() - t0
                 meter.inferences += 1
+                follow_arming(ts)  # after the slow part, so a disarm isn't a check late
                 area_labels, in_zone = areas.locate(detections, wh)
                 visits.update(ts, detections, area_labels, in_zone, frame.image)
-                step = machine.update(bool(in_zone.any()))
+                step = machine.update(arm.armed and bool(in_zone.any()))
+                if in_zone.any() and not arm.armed and ts - last_disarmed_log >= 10:
+                    last_disarmed_log = ts
+                    log.info("person in alarm area while disarmed: no siren (people=%d)", int(in_zone.sum()))
             else:
+                follow_arming(ts)
                 visits.expire(ts)
                 step = machine.tick()
             # Post-roll counts from the last actual sighting, not from when the
@@ -251,9 +296,17 @@ def run(
                         frame.image, detections, in_zone, areas.polygons(wh), machine.state,
                         f"in alarm area: {int(in_zone.sum())}  hits: {machine.hits}  "
                         f"visits: {len(visits.active())}" + ("  REC" if clips.current_id else ""),
+                        armed=arm.armed,
                     )
+                draw_arm_state(annotated, arm)
                 cv2.imshow(WINDOW, annotated)
-                if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord("a"), ord("A")):
+                    # A held key repeats; only the first press counts.
+                    if time.monotonic() - last_arm_key > 0.7:
+                        arming.choose(not arm.armed, wall(ts), "preview")
+                    last_arm_key = time.monotonic()
+                if key in (ord("q"), 27):
                     log.info("quit from preview window")
                     break
 
@@ -271,6 +324,7 @@ def run(
     finally:
         end_ts = clock()
         log.info("shutting down (triggers this run: %d)", triggers)
+        arming.close()
         alarm.close()
         source.close()
         visits.close_all()

@@ -145,6 +145,7 @@ The full check tests each part once, the way a real run uses it, and prints
 | Recording | a 5s clip with video and sound, saved in `recordings/tests/` for you to watch |
 | Alarm sound | plays the siren for 2s, quietly or at real volume (it asks), and asks if you heard it |
 | Disk, folders, sleep | free space, writable folders, whether the Mac will sleep or is on battery |
+| Armed | whether the siren is armed, and why |
 
 It exits with code 1 if anything failed, so you can script it.
 
@@ -205,6 +206,35 @@ preview window, e.g. headless watching after a quick look.
 
 Stop it with **Ctrl+C**. That stops any alarm that's playing and releases the
 camera. Press Ctrl+C a second time to force-quit.
+
+### Arm and disarm
+
+**Armed**, a person in an alarm area sounds the siren. **Disarmed**, the siren
+never sounds, but people are still detected, recorded, logged and reported.
+Unless you choose otherwise, it's armed.
+
+- **In the preview window:** press `A`. A strip at the top shows the state:
+  green for ARMED, amber for DISARMED. While disarmed, alarm-area outlines are grey.
+- **From any terminal**, e.g. when running headless (from this folder):
+
+```bash
+uv run yardwatch-alarm           # armed or disarmed, and why
+uv run yardwatch-alarm disarm
+uv run yardwatch-alarm arm
+```
+
+A running yardwatch follows within a second. Disarming stops a siren that's
+sounding. Arming while someone is already in the area sounds it after the
+usual debounce.
+
+Good to know:
+- Your choice is kept in `state/arming.json` and **survives a restart**. Starting
+  while disarmed logs a warning, and `yardwatch-check` warns too.
+- If that file can't be read or is damaged, yardwatch logs an error and stays **armed**.
+  Arm or disarm again to replace the file.
+- A walk test always tests the alarm, even when disarmed.
+- Runs on a video file don't read or change the real state. They start armed,
+  and `A` works for that run only.
 
 ### What triggers it
 
@@ -315,7 +345,8 @@ sight for `tracking.visit_end_seconds` (5s). Each visit records:
 | `run_start` / `run_stop` | source, areas / triggers, visits, clips |
 | `visit_start` | visit, track, area |
 | `area_enter` / `area_exit` | visit, area |
-| `visit_end` | visit, start, end, duration_s, path, area_seconds, alarm_area_s, alarm, thumbnail, incidents |
+| `visit_end` | visit, start, end, duration_s, path, area_seconds, alarm_area_s, alarm, alarm_area_while_disarmed, thumbnail, incidents |
+| `arm_state` | armed, cause, by; `carried_over` marks the repeat at the start of each day. `run_start` has armed and cause too |
 | `alarm_start` / `alarm_end` | visits, people, snapshot, incident / duration_s |
 | `clip_saved` | incident, clip, start, end, duration_s, visits |
 
@@ -329,7 +360,9 @@ uv run yardwatch-report --days 7 --out week.md   # the last 7 days to a file
 
 The report has a short summary, tables of alarms and visits with their paths
 and clip/thumbnail paths, and a "How to read this" section for an LLM reviewer.
-Leave that section out with `--no-legend`.
+Leave that section out with `--no-legend`. The summary also says when the siren
+was armed and disarmed, and lists people who were in an alarm area while it was
+disarmed, so that doesn't look like a missed alarm.
 
 Example row:
 
@@ -402,6 +435,7 @@ Covered without a camera:
 - config bootstrap from the example; the settings-you're-missing list
 - `yardwatch-check` steps (recording uses synthetic frames and a tone)
 - the walk test end to end on a generated video, and its timeline
+- arm/disarm: the main loop with a fake camera and siren, damaged state files, the preview key
 
 ## Project layout
 
@@ -423,6 +457,7 @@ src/yardwatch/
   events.py                 JSONL activity log
   recorder.py               ffmpeg rolling-segment recorder, clips, retention
   state.py                  IDLE/ARMED_CANDIDATE/ALARMING/COOLDOWN state machine
+  arming.py                 armed/disarmed state and command (yardwatch-alarm)
   alarm.py                  Alarm interface, AfplayAlarm, CompositeAlarm, LogAlarm
   annotate.py               preview / snapshot drawing
   logging_setup.py          console + rotating key=value file log
