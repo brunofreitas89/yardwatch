@@ -18,6 +18,7 @@ file names, so clips line up with detection timestamps.
 
 from __future__ import annotations
 
+import functools
 import logging
 import queue
 import shutil
@@ -39,6 +40,29 @@ log = logging.getLogger(__name__)
 
 NO_FRAME_SESSION_END_SECONDS = 3.0
 EARLY_EXIT_SECONDS = 5.0
+
+
+@functools.cache
+def _input_queue_supported() -> bool:
+    """Whether ffmpeg takes -thread_queue_size before an input.
+
+    Up to ffmpeg 8 it enlarges the input packet queue (the small default can drop
+    live audio). ffmpeg 9 made it output-only and refuses to start if it's given
+    for an input. Ask ffmpeg itself rather than parsing version strings.
+    """
+    try:
+        return subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+             "-thread_queue_size", "64", "-f", "lavfi", "-i", "anullsrc",
+             "-t", "0.05", "-f", "null", "-"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+        ).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _input_queue(size: int) -> list[str]:
+    return ["-thread_queue_size", str(size)] if _input_queue_supported() else []
 
 
 def ffmpeg_available() -> bool:
@@ -228,9 +252,9 @@ class SegmentRecorder(_Recorder):
             audio = self.audio_ok
             cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-y",
                    "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}",
-                   "-framerate", str(cfg.fps), "-thread_queue_size", "512", "-i", "pipe:0"]
+                   "-framerate", str(cfg.fps), *_input_queue(512), "-i", "pipe:0"]
             if audio:
-                cmd += ["-thread_queue_size", "1024", *self.audio_input]
+                cmd += [*_input_queue(1024), *self.audio_input]
                 # No -shortest: in ffmpeg 8 it buffers up to 10 s (shortest_buf_duration),
                 # which delays every segment. The session is ended with SIGINT instead.
                 cmd += ["-map", "0:v", "-map", "1:a",

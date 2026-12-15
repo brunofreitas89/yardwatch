@@ -296,3 +296,17 @@ def test_seen_at_only_reports_current_sightings(setup):
     assert [v.track_id for v in tracker.seen_at(2.0)] == [4]
     tracker.update(3.0, sv.Detections.empty(), [], np.zeros(0, bool))
     assert tracker.seen_at(3.0) == [] and tracker.anyone_present
+
+
+@pytest.mark.parametrize("returncode, expected", [(0, ["-thread_queue_size", "512"]), (234, [])])
+def test_input_queue_option_only_when_ffmpeg_accepts_it(monkeypatch, returncode, expected):
+    # Regression: ffmpeg 9 exits with 234 if the option precedes an input.
+    from yardwatch import recorder
+
+    monkeypatch.setattr(recorder.subprocess, "run",
+                        lambda *a, **k: recorder.subprocess.CompletedProcess(a, returncode))
+    recorder._input_queue_supported.cache_clear()
+    try:
+        assert recorder._input_queue(512) == expected
+    finally:
+        recorder._input_queue_supported.cache_clear()
