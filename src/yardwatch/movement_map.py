@@ -131,7 +131,7 @@ def export_tracks(path: Path, tracks: list[Track]) -> None:
                     "start": track.start.isoformat(timespec="seconds"), "end": track.end.isoformat(timespec="seconds"),
                     "distance_m": None if distance.metres is None else round(distance.metres, 2),
                     "distance_status": distance.status, "distance_partial": distance.partial,
-                    "position_confirmed": track.view.confirmed,
+                    "position_confirmed": track.confirmed,
                     "points": [point(track, i, metres) for i in range(len(track.t))],
                 })
             json.dump(out, f, indent=1)
@@ -143,7 +143,7 @@ def export_tracks(path: Path, tracks: list[Track]) -> None:
             metres = track.metres()
             for i in range(len(track.t)):
                 writer.writerow({"visit": track.visit_id, "view": track.view.id, "test": track.test,
-                                 **point(track, i, metres), "position_confirmed": track.view.confirmed})
+                                 **point(track, i, metres), "position_confirmed": track.confirmed})
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -173,21 +173,24 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         out = args.out or cfg.movement.folder / "maps"
         out.mkdir(parents=True, exist_ok=True)
-        for view in {t.view.id: t.view for t in tracks}.values():
-            mine = [t for t in tracks if t.view.id == view.id]
+        # Visits that may have been in another camera position get pictures of their own.
+        groups = sorted({(t.view.id, not t.confirmed) for t in tracks})
+        for view_id, doubtful in groups:
+            mine = [t for t in tracks if (t.view.id, not t.confirmed) == (view_id, doubtful)]
+            view = mine[0].view
             background = background_image(view, args.background)
             walked = total([t.distance() for t in mine])
-            visits = f"{len(mine)} visit{'s' if len(mine) != 1 else ''}"
+            visits = f"{len(mine)} {'unconfirmed ' if doubtful else ''}visit{'s' if len(mine) != 1 else ''}"
             caption = f"{period.replace('_', ' ')}  {visits}"
             if view.plane:
                 caption += f", {walked.describe()} walked"
             print(f"View {view.id} ({view.source}): {visits}, distance walked: {walked.describe()}"
                   + ("" if view.plane else " (run yardwatch-calibrate to measure it)"))
-            if not view.confirmed:
-                print(f"  Not certain that this is view {view.assumed_view}: the camera may have moved. "
+            if doubtful:
+                print("  It isn't certain (yet) that the camera was in this position. "
                       "See 'If the camera moves' in the README.")
             for kind, render in (("paths", render_paths), ("heatmap", render_heatmap)):
-                path = out / f"{kind}-{period}-view{view.id}.png"
+                path = out / f"{kind}-{period}-view{view.id}{'-unconfirmed' if doubtful else ''}.png"
                 if not cv2.imwrite(str(path), render(background, mine, caption)):
                     raise OSError(f"could not write {path}")
                 print(f"  wrote {path}")

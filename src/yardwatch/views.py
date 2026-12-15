@@ -5,10 +5,13 @@ A view is one source in one position. What a position looks like is kept as
 looks while yardwatch runs, so one that ran from day into night is recognised
 in both.
 
-When a new picture can't be matched to the known position and can't be ruled
-out either (night against day), the run gets a separate, unconfirmed view. It
-borrows the calibration of the view it is assumed to be, and everything measured
-in it is marked as unconfirmed until a later picture settles the question.
+There are three answers. SAME and MOVED_AWAY both need a good match, spread over
+the picture, that measures how far the picture shifted. Anything else is UNSURE:
+two pictures that don't match may be night and day, a switch to infrared, or
+something in the way, so that is never taken as proof that the camera moved.
+
+Many cameras write the time and a name on the picture. That text stays put when
+the camera moves, so the top and bottom of the picture, where it is, are ignored.
 """
 
 from __future__ import annotations
@@ -31,12 +34,10 @@ MOVED = 0.015  # a shift by this fraction of the frame width means the camera mo
 EXACT = 0.005  # shift allowed for a look that others will be compared with
 MIN_MATCHES = 25  # matching details needed to judge that
 MIN_SPREAD = 0.3  # of the width they must cover, or it may be one object that moved
-# Two pictures at least this bright (0-255), this alike in brightness and this
-# detailed should match if they show the same place.
-DAYLIGHT = 60.0
-LIKE_LIGHT = 2.0
-DETAILED = 300
-MAX_VIEWS_TRIED = 20
+MIN_SPREAD_DOWN = 0.12  # the same up and down (also of the width), or it may be a line of text
+TEXT_BAND = 0.16  # of the height, at the top and at the bottom: cameras write there
+DARK = 60.0  # average brightness (0-255) under which noise needs smoothing
+MAX_VIEWS_TRIED = 8  # comparing takes about 10 ms per look
 
 SAME, MOVED_AWAY, UNSURE, NEW = "same", "moved", "unsure", "new"
 
@@ -60,13 +61,17 @@ def look_at(frames: np.ndarray | Sequence[np.ndarray]) -> Look:
         cv2.resize(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), size, interpolation=cv2.INTER_AREA).astype(np.float32)
         for f in frames
     ], axis=0)
-    light = float(gray.mean())
+    band = round(TEXT_BAND * size[1])
+    scene = gray[band:size[1] - band]
+    light = float(scene.mean())
     # Stretch dark pictures to the full range first; ORB ignores faint contrast.
-    low, high = np.percentile(gray, (1, 99.5))
+    low, high = np.percentile(scene, (1, 99.5))
     gray = np.clip((gray - low) * 255 / max(high - low, 4), 0, 255)
-    if light < DAYLIGHT:
+    if light < DARK:
         gray = cv2.GaussianBlur(gray, (0, 0), 1.2)
-    points, descriptors = cv2.ORB_create(nfeatures=1500).detectAndCompute(gray.astype(np.uint8), None)
+    mask = np.zeros(gray.shape, np.uint8)
+    mask[band:size[1] - band] = 255
+    points, descriptors = cv2.ORB_create(nfeatures=1500).detectAndCompute(gray.astype(np.uint8), mask)
     if descriptors is None:
         return Look(light, np.zeros((0, 2), np.float32), np.zeros((0, 32), np.uint8))
     return Look(light, np.float32([p.pt for p in points]), descriptors)
@@ -85,7 +90,9 @@ def shift_between(a: Look, b: Look) -> float | None:
     moved, inliers = cv2.estimateAffinePartial2D(pa, pb, ransacReprojThreshold=3.0)
     if moved is None or int(inliers.sum()) < max(MIN_MATCHES, 0.2 * len(matches)):
         return None
-    if np.ptp(pa[inliers.ravel() == 1, 0]) < MIN_SPREAD * WIDTH:
+    # Leaving out the outermost few, which can be chance matches.
+    (left, top), (right, bottom) = np.percentile(pa[inliers.ravel() == 1], (5, 95), axis=0)
+    if right - left < MIN_SPREAD * WIDTH or bottom - top < MIN_SPREAD_DOWN * WIDTH:
         return None
     spots = np.array([[0, 0], [WIDTH, 0], [WIDTH, 0.6 * WIDTH], [0, 0.6 * WIDTH]], float)
     return float(np.linalg.norm(spots @ moved[:, :2].T + moved[:, 2] - spots, axis=1).max() / WIDTH)
@@ -96,7 +103,7 @@ def view_shift(reference: np.ndarray, frame: np.ndarray) -> float | None:
 
 
 def judge(known: Iterable[Look], look: Look) -> tuple[str, float | None]:
-    """(SAME, shift), (MOVED_AWAY, ...) or (UNSURE, None) for a picture against
+    """(SAME, shift), (MOVED_AWAY, shift) or (UNSURE, None) for a picture against
     the looks of one position."""
     verdict: tuple[str, float | None] = (UNSURE, None)
     for old in known:
@@ -109,45 +116,49 @@ def judge(known: Iterable[Look], look: Look) -> tuple[str, float | None]:
             if shift <= MOVED:
                 return SAME, shift
             verdict = (MOVED_AWAY, shift)
-        elif (min(old.light, look.light) >= DAYLIGHT
-              and max(old.light, look.light) <= LIKE_LIGHT * min(old.light, look.light)
-              and min(len(old.points), len(look.points)) >= DETAILED and verdict[1] is None):
-            verdict = (MOVED_AWAY, None)  # two good daylight pictures of different scenes
     return verdict
 
 
+def find_view(store: TrackStore, source: str, look: Look, frame_wh: tuple[int, int]) -> tuple[View | None, str]:
+    """The view this look belongs to. SAME: that one. MOVED_AWAY: none, the
+    camera has moved away from the last one. UNSURE: the last one, but it
+    can't be told whether it still is. NEW: none known yet."""
+    w, h = frame_wh
+    known = [v for v in store.views(source) if abs(v.frame_wh[0] / v.frame_wh[1] - w / h) < 0.02]
+    if not known:
+        return None, NEW
+    last, told = known[0], UNSURE
+    for view in known[:MAX_VIEWS_TRIED]:  # also finds an earlier view if the camera was put back
+        verdict = judge(store.looks(view.id), look)[0]
+        if verdict == SAME:
+            return view, SAME
+        if view is last:
+            told = verdict
+    if (told == UNSURE and last.plane is None and len(look.points) >= MIN_MATCHES
+            and all(len(old.points) < MIN_MATCHES for old in store.looks(last.id))):
+        return None, NEW  # it began in the dark, so it could never be recognised
+    return (None if told == MOVED_AWAY else last), told
+
+
+def new_view(store: TrackStore, source: str, frame: np.ndarray, look: Look, empty: bool = False) -> View:
+    """The camera is somewhere new. `empty`: there is nobody in the frame."""
+    before = store.views(source)
+    if before:
+        store.lost_view(before[0].id, moved=True)
+    return store.add_view(source, frame, look=look, empty=empty)
+
+
 def resolve_view(store: TrackStore, source: str, frames: np.ndarray | Sequence[np.ndarray],
-                 force_new: bool = False, empty: bool = False) -> tuple[View, str]:
-    """The stored view these frames show, or a new one. The second value says
-    why: "same", "moved", "new" (nothing known yet) or "unsure" (a new,
-    unconfirmed view). `empty`: there is nobody in the frames."""
+                 force_new: bool = False) -> tuple[View, str]:
+    """The stored view these frames show. Adds one if there is none yet (NEW) or
+    the camera has moved (MOVED_AWAY). On UNSURE it is the last view, which may
+    be wrong."""
     frames = [frames] if isinstance(frames, np.ndarray) else list(frames)
     h, w = frames[-1].shape[:2]
     look = look_at(frames)
-    known = [v for v in store.views(source) if abs(v.frame_wh[0] / v.frame_wh[1] - w / h) < 0.02]
-    if force_new or not known:
-        return store.add_view(source, frames[-1], look=look, empty=empty), NEW
-    # Confirmed views first: matching one of those settles it. This also finds
-    # an earlier view if the camera was put back.
-    verdicts = {}
-    for view in sorted(known, key=lambda v: not v.confirmed)[:MAX_VIEWS_TRIED]:
-        verdicts[view.id] = judge(store.looks(view.id), look)[0]
-        if verdicts[view.id] == SAME:
-            store.use_view(view.id)
-            return view, SAME
-    last = known[0].id if known[0].confirmed else known[0].assumed_view
-    if verdicts.get(last, UNSURE) == UNSURE:
-        return store.add_view(source, frames[-1], look=look, assumed_view=last, empty=empty), UNSURE
-    return store.add_view(source, frames[-1], look=look, empty=empty), MOVED_AWAY
-
-
-def confirm_view(store: TrackStore, view: View, same_as: int) -> View:
-    """The unconfirmed `view` is the same position as `same_as`. Merge them, and
-    any other unconfirmed views (earlier nights, say) that this settles as well."""
-    merged = store.merge_view(view.id, same_as)
-    for other in store.views(view.source):
-        if other.assumed_view == same_as:
-            known = store.looks(same_as)
-            if any(judge(known, look)[0] == SAME for look in store.looks(other.id)):
-                merged = store.merge_view(other.id, same_as)
-    return merged
+    view, verdict = (None, NEW) if force_new else find_view(store, source, look, (w, h))
+    if view is None:
+        return new_view(store, source, frames[-1], look), verdict
+    if verdict == SAME:
+        store.use_view(view.id)
+    return view, verdict

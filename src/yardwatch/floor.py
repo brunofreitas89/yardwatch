@@ -124,8 +124,8 @@ class Distance:
 
     "complete"     metres is the distance walked
     "partial"      metres is a minimum: some movement couldn't be measured
-    "unconfirmed"  the camera may have moved since it was calibrated, so metres
-                   may be wrong (and may be partial too, see `partial`)
+    "unconfirmed"  it isn't certain (yet) that the camera was where it was
+                   calibrated, so metres may be wrong (and may be partial too, see `partial`)
     "unknown"      metres is None, `reason` says why
     """
 

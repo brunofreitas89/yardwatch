@@ -3,6 +3,7 @@
     uv run yardwatch-calibrate --width 2.4 --length 5    click its corners on a camera frame
     uv run yardwatch-calibrate --new-view                the camera moved: start afresh
     uv run yardwatch-calibrate --not-moved               it did not: confirm "unconfirmed" distances
+    uv run yardwatch-calibrate --not-moved 1             the same, and say which view it still is
     uv run yardwatch-calibrate --list                    camera views and their calibrations
 
 Click the four corners in order around the rectangle. The side from corner 1 to
@@ -29,7 +30,7 @@ from .config import load_config
 from .floor import FloorPlane
 from .source import grab_single_frame, parse_source
 from .tracks import TrackStore
-from .views import MOVED_AWAY, SAME, confirm_view, resolve_view
+from .views import SAME, UNSURE, judge, look_at, resolve_view
 from .zone import to_normalized
 
 WINDOW = "yardwatch floor calibration"
@@ -146,9 +147,8 @@ def _list(folder: Path) -> int:
         with TrackStore(folder) as store:
             for v in store.views():
                 size = f"{v.plane.width_m:g} x {v.plane.length_m:g} m" if v.plane else "not calibrated"
-                note = "" if v.confirmed else f"  (unconfirmed: is it view {v.assumed_view}?)"
                 print(f"view {v.id}  since {datetime.fromtimestamp(v.created_at):%Y-%m-%d %H:%M}  "
-                      f"{size:<16} {v.source}{note}")
+                      f"{size:<16} {v.source}")
     except FileNotFoundError:
         print("No camera views yet.")
     except (sqlite3.Error, RuntimeError) as e:
@@ -157,22 +157,54 @@ def _list(folder: Path) -> int:
     return 0
 
 
-def _not_moved(folder: Path, source: str, frame: np.ndarray) -> int:
-    """The owner says the camera is where it was: confirm the view it shows now."""
+def _same_shape(a: tuple[int, int], b: tuple[int, int]) -> bool:
+    return abs(a[0] / a[1] - b[0] / b[1]) < 0.02
+
+
+def _not_moved(folder: Path, source: str, frame: np.ndarray, same_as: int | None = None) -> int:
+    """The owner says the camera is where it was. That always beats what the
+    pictures seem to show. `same_as`: the view it still is, if they named one."""
+    look = look_at(frame)
     with TrackStore(folder) as store:
-        if not store.views(source):
-            print("Nothing recorded from this camera yet.")
+        views = {v.id: v for v in store.views(source)}
+        if not views:
+            print("Nothing recorded from this camera yet.", file=sys.stderr)
             return 1
-        view, verdict = resolve_view(store, source, frame)
-        if verdict == MOVED_AWAY:
-            print(f"The picture doesn't match the earlier ones, so the camera did move. It is now view {view.id}; "
-                  "run yardwatch-calibrate to measure distances in it.", file=sys.stderr)
+        current = view = next(iter(views.values()))
+        if same_as is not None:
+            if same_as not in views:
+                print(f"There is no view {same_as} of this camera. The views are: "
+                      f"{', '.join(map(str, sorted(views)))}", file=sys.stderr)
+                return 1
+            view = views[same_as]
+        elif current.plane is None and judge(store.looks(current.id), look)[0] == SAME:
+            # There is no doubt that this is the current view, so what they say is wrong is
+            # that it began: the camera had not moved from the (last calibrated) view before.
+            before, id_ = [], current.follows
+            while id_ in views and id_ != current.id and views[id_] not in before:
+                before.append(views[id_])
+                id_ = views[id_].follows
+            view = next((v for v in before if v.plane), before[0] if before else current)
+        if not (_same_shape(view.frame_wh, current.frame_wh) and _same_shape(view.frame_wh, frame.shape[1::-1])):
+            print(f"The picture has another shape than view {view.id}, so positions in it don't fit. "
+                  "Run yardwatch-calibrate to measure this one.", file=sys.stderr)
             return 1
-        if view.confirmed:
-            print(f"This is view {view.id}, and nothing about it was unconfirmed.")
+        if view.id != current.id:
+            store.merge_view(current.id, view.id)
+            print(f"View {current.id} was not another position after all: it is now part of view {view.id}.")
+        since = store.vouch_for(view.id)
+        print(f"Confirmed: this is view {view.id}, and the camera has not moved since "
+              f"{datetime.fromtimestamp(since):%Y-%m-%d %H:%M}.")
+        if judge([look], look)[0] == SAME:  # there is enough to see
+            store.add_look(view.id, look)
+            print("It will be recognised in this light from now on. "
+                  "A running yardwatch notices within a minute or two.")
         else:
-            view = confirm_view(store, view, view.assumed_view)
-            print(f"Confirmed: this is view {view.id}. It will be recognised in this light from now on.")
+            print("But the picture shows too little to recognise it by (too dark?), so visits from now on stay "
+                  "unconfirmed until there is more light. You can run this again later to confirm them.")
+        if view.id == current.id and view.plane is None and view.follows in views:
+            print(f"View {view.id} is not calibrated. If the camera never moved away from view {view.follows}, "
+                  f"run: yardwatch-calibrate --not-moved {view.follows}")
     return 0
 
 
@@ -185,8 +217,9 @@ def main(argv: list[str] | None = None) -> int:
     moved = p.add_mutually_exclusive_group()
     moved.add_argument("--new-view", action="store_true",
                        help="the camera has moved: leave earlier tracks and their calibration alone")
-    moved.add_argument("--not-moved", action="store_true",
-                       help="the camera has not moved: confirm distances marked as unconfirmed, and exit")
+    moved.add_argument("--not-moved", nargs="?", type=int, const=0, metavar="VIEW",
+                       help="the camera has not moved: confirm distances marked as unconfirmed, and exit. "
+                            "VIEW: the number of the view it still is (default: worked out from the picture)")
     p.add_argument("--list", action="store_true", help="list camera views and exit")
     p.add_argument("--source", help="override source (device index, rtsp:// URL, or video file)")
     args = p.parse_args(argv)
@@ -203,8 +236,8 @@ def main(argv: list[str] | None = None) -> int:
     spec = parse_source(cfg.source)
     try:
         frame = grab_single_frame(spec, cfg.capture)
-        if args.not_moved:
-            return _not_moved(cfg.movement.folder, spec.describe(), frame)
+        if args.not_moved is not None:
+            return _not_moved(cfg.movement.folder, spec.describe(), frame, args.not_moved or None)
         width = args.width if args.width is not None else _ask_metres("Width (corner 1 to 2)")
         length = args.length if args.length is not None else _ask_metres("Length (corner 2 to 3)")
         picked = pick_rectangle(frame, width, length)
@@ -213,7 +246,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         with TrackStore(cfg.movement.folder, create=True) as store:
             view, verdict = resolve_view(store, spec.describe(), frame, force_new=args.new_view)
-            # An unconfirmed view gets a calibration of its own here, and so stands by itself.
+            if verdict == UNSURE:  # not certain to be that view, so don't replace its calibration
+                view, verdict = resolve_view(store, spec.describe(), frame, force_new=True)
             store.calibrate(view.id, *picked)
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
@@ -222,7 +256,9 @@ def main(argv: list[str] | None = None) -> int:
     if verdict == SAME:
         print("It also applies to the tracks already recorded from this camera position.")
     else:
-        print("This is a new camera view. If yardwatch is running, restart it to use it.")
+        print("This is a new camera view. A running yardwatch notices within a minute or two.\n"
+              "If the camera is where it was before, run: yardwatch-calibrate --not-moved VIEW\n"
+              "(--list shows the numbers).")
     return 0
 
 

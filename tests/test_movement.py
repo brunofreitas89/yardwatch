@@ -22,9 +22,9 @@ from yardwatch import calibrate, movement, movement_map, report, tracks
 from yardwatch.config import MovementConfig, load_config
 from yardwatch.events import EventLog, WallClock
 from yardwatch.floor import Distance, FloorPlane, foot_point, total, walked
-from yardwatch.movement import MovementRecorder, resolve_view, view_shift
+from yardwatch.movement import MovementRecorder
 from yardwatch.tracks import TrackStore, VisitPoints
-from yardwatch.views import look_at, shift_between
+from yardwatch.views import judge, look_at, resolve_view, shift_between, view_shift
 from yardwatch.visits import VisitTracker
 
 from conftest import EXAMPLE, make_user_config
@@ -74,6 +74,9 @@ def scene(seed=1, shape=(H, W)):
 
 def crop(img, dx=0, dy=0):
     return img[100 + dy:100 + dy + H, 100 + dx:100 + dx + W].copy()
+
+
+HERE, MOVED, BLACK = crop(scene()), crop(scene(), dx=100), np.zeros((H, W, 3), np.uint8)
 
 
 def at_night(img, seed=0, light=0.12):
@@ -230,6 +233,11 @@ def walk(visit="v20261214-140000-1", start=T0, n=30, track=1, y=7.0):
     return VisitPoints(visit, track, t, [(t + i * 0.2, float(a), float(b), True) for i, (a, b) in enumerate(xy)])
 
 
+def sure(store, view_id):
+    """The camera was in this view all through the days the tests use."""
+    store.saw_view(view_id, (T0 - timedelta(days=60)).timestamp(), (T0 + timedelta(days=60)).timestamp())
+
+
 @pytest.fixture
 def store(tmp_path):
     with TrackStore(tmp_path / "movement", create=True) as s:
@@ -306,6 +314,7 @@ def test_migration_can_rebuild_the_visits_table(tmp_path, monkeypatch):
         view = s.add_view("x", crop(scene()))
         s.calibrate(view.id, RECT, 3, 4)
         s.add(view.id, [walk()])
+        sure(s, view.id)
     rebuild = ["CREATE TABLE visits_new (id INTEGER PRIMARY KEY, visit_id TEXT NOT NULL UNIQUE, "
                "view_id INTEGER NOT NULL REFERENCES views(id), track_id INTEGER NOT NULL, started_at REAL NOT NULL, "
                "ended_at REAL NOT NULL, test INTEGER NOT NULL, run TEXT NOT NULL, shared_id INTEGER NOT NULL DEFAULT 0, "
@@ -340,14 +349,17 @@ def test_two_runs_with_the_same_visit_id_are_not_mixed(store):
     assert d.status == "unknown" and "two runs" in d.reason
 
 
-def test_pruning_spares_views_in_use_or_borrowed_from(store):
+def test_pruning_spares_views_in_use_under_either_name(store):
     now = time.time()
     used = store.add_view("d", crop(scene()), now=now - 9 * 86400)
-    night = store.add_view("d", crop(scene(2)), now=now - 9 * 86400, assumed_view=used.id)
-    store.add_view("d", crop(scene(3)), now=now)
-    store.prune(1, now=now, keep_views=[night.id])
-    assert {used.id, night.id} <= {v.id for v in store.views()}
-    store.add(night.id, [walk()])
+    other = store.add_view("d", crop(scene(2)), now=now - 9 * 86400)
+    store.merge_view(other.id, used.id)
+    store.use_view(used.id, now=now - 9 * 86400)
+    newest = store.add_view("d", crop(scene(3)), now=now)
+    store.prune(1, now=now, keep_views=[other.id])
+    assert {v.id for v in store.views()} == {used.id, newest.id}
+    store.add(other.id, [walk()])
+    assert store.track(walk().visit_id).view.id == used.id
 
 
 def test_reading_does_not_create_a_database(tmp_path):
@@ -383,38 +395,133 @@ def test_views_follow_the_camera(store):
     assert verdict == "moved" and moved.id != first.id
     # Nudged back: the first view and its calibration are used again.
     assert resolve_view(store, "device:0", crop(big)) == (first, "same")
-    dark, verdict = resolve_view(store, "device:0", np.zeros((H, W, 3), np.uint8))
-    assert verdict == "unsure" and dark.assumed_view == first.id and not dark.confirmed
-    other, verdict = resolve_view(store, "device:0", crop(scene(9)))  # daylight, somewhere else
-    assert verdict == "moved" and other.confirmed and other.plane is None
+    # Nothing in common is no proof of a move: dark, infrared, a van in front, or somewhere else.
+    for picture in (np.zeros((H, W, 3), np.uint8), crop(scene(9))):
+        view, verdict = resolve_view(store, "device:0", picture)
+        assert (view.id, verdict) == (first.id, "unsure")
+    assert len(store.views()) == 2
     assert resolve_view(store, "device:1", crop(big))[1] == "new"
 
 
-def test_unconfirmed_views_borrow_a_calibration_and_say_so(store):
-    day = store.add_view("device:0", crop(scene()))
-    store.calibrate(day.id, RECT, 3, 4)
-    black = np.zeros((H, W, 3), np.uint8)
-    night, _ = resolve_view(store, "device:0", black)
-    store.add(night.id, [walk("n")])
-    d = store.distance("n")
-    assert d.status == "unconfirmed" and not d.complete
-    assert d.metres == pytest.approx(4, abs=0.3) and d.describe().endswith("(unconfirmed)")
-    merged = store.merge_view(night.id, day.id)
-    assert merged.id == day.id and store.distance("n").status == "complete"
-    other, _ = resolve_view(store, "device:0", black)
-    store.add(other.id, [walk("o")])
-    store.separate_view(other.id)  # it had moved after all
-    assert store.distance("o").status == "unknown"
+def test_visits_are_confirmed_only_between_two_recognitions(store):
+    view = store.add_view("device:0", crop(scene()))
+    store.calibrate(view.id, RECT, 3, 4)
+    t0 = T0.timestamp()
+
+    def status(visit):
+        return store.distance(visit).status
+
+    store.add(view.id, [walk("a")])  # 6 s
+    d = store.distance("a")
+    assert d.status == "unconfirmed" and d.describe().endswith("(unconfirmed)")
+    assert d.metres == pytest.approx(4, abs=0.3)
+    store.saw_view(view.id, t0 - 5, t0 + 3)
+    assert status("a") == "unconfirmed"  # it went on after the check
+    store.saw_view(view.id, t0 + 100, t0 + 100)
+    assert status("a") == "complete"
+    store.add(view.id, [walk("b", T0 + timedelta(seconds=110))])
+    store.lost_view(view.id)
+    store.saw_view(view.id, t0 + 200, t0 + 300)  # a check in between couldn't tell
+    assert status("a") == "complete" and status("b") == "unconfirmed"
+    assert store.vouch_for(view.id, t0 + 400) == t0 - 5  # the owner can
+    assert status("b") == "complete"
+    store.lost_view(view.id, moved=True)
+    store.add(view.id, [walk("c", T0 + timedelta(seconds=410))])
+    store.saw_view(view.id, t0 + 500, t0 + 500)  # put back, then too dark to tell
+    store.lost_view(view.id)
+    assert store.vouch_for(view.id, t0 + 600) == t0 + 500  # this doesn't undo the move
+    assert status("c") == "unconfirmed"
 
 
-def test_night_first_then_different_day_positions_do_not_share_a_view(store):
-    black = np.zeros((H, W, 3), np.uint8)
-    first, _ = resolve_view(store, "d", black)
-    big = scene()
-    a, va = resolve_view(store, "d", crop(big))
-    b, vb = resolve_view(store, "d", crop(big, dx=80))
-    assert (va, vb) == ("unsure", "unsure") and len({first.id, a.id, b.id}) == 3
-    assert resolve_view(store, "d", crop(big))[0].id == a.id
+def test_view_ids_are_never_reused_and_merged_ones_stay_valid(store):
+    """A running recorder may hold the ID of a view another program merged."""
+    a = store.add_view("device:0", crop(scene()))
+    store.calibrate(a.id, RECT, 3, 4)
+    b = store.add_view("device:0", crop(scene(2)))
+    store.add(b.id, [walk("before")])
+    assert store.merge_view(b.id, a.id).id == store.view(b.id).id == a.id
+    other = store.add_view("device:1", crop(scene(3)))
+    assert other.id not in (a.id, b.id)
+    store.add(b.id, [walk("after")])
+    store.saw_view(b.id, T0.timestamp(), T0.timestamp() + 60)
+    assert store.refresh_background(b.id, crop(scene())) and store.looks(b.id)
+    for visit in ("before", "after"):
+        assert store.track(visit).view.id == a.id and store.distance(visit).status == "complete"
+    store._db.execute("DELETE FROM views WHERE id = ?", (other.id,))
+    assert store.add_view("device:2", crop(scene(4))).id > other.id
+    with pytest.raises(KeyError):
+        store.add(other.id, [walk("x")])
+
+
+def test_reading_sees_one_moment_while_views_are_merged(store):
+    views = [store.add_view("d", crop(scene())[:72, :128]).id for _ in range(2)]
+    stop = threading.Event()
+
+    def keep_merging():
+        with TrackStore(store.folder) as s:
+            while not stop.is_set():
+                new = s.add_view("d", crop(scene())[:72, :128], look=s.looks(views[0])[0])
+                s.add(new.id, [walk("v", n=3)])
+                s.merge_view(new.id, views[0])
+                s._db.execute("DELETE FROM visits")
+                s._db.execute("DELETE FROM views WHERE id = ?", (new.id,))
+
+    thread = threading.Thread(target=keep_merging)
+    thread.start()
+    try:
+        until = time.monotonic() + 1.5
+        while time.monotonic() < until:
+            for track in store.tracks(DAY):
+                assert len(track.t) == 3
+    finally:
+        stop.set()
+        thread.join()
+
+
+def test_a_failed_commit_leaves_the_store_usable(store):
+    class Full:
+        def __init__(self, db):
+            self.db, self.in_transaction = db, False
+
+        def execute(self, sql):
+            if sql == "COMMIT":
+                raise sqlite3.OperationalError("disk is full")
+            self.db.execute(sql)
+            self.in_transaction = self.db.in_transaction
+
+    with pytest.raises(sqlite3.OperationalError), tracks._Transaction(Full(store._db), "IMMEDIATE"):
+        pass
+    assert not store._db.in_transaction
+    store.add_view("d", crop(scene()))
+
+
+def test_a_first_run_in_the_dark_does_not_spoil_the_days(store):
+    first, _ = resolve_view(store, "d", BLACK)
+    assert resolve_view(store, "d", BLACK)[0].id == first.id
+    day, verdict = resolve_view(store, "d", HERE)
+    assert verdict == "new" and day.id != first.id
+    assert resolve_view(store, "d", MOVED)[1] == "moved"
+    assert resolve_view(store, "d", HERE)[0].id == day.id
+
+
+def written_on(img, text, size=2.0):
+    """The time and a name, as many cameras write them."""
+    img = img.copy()
+    for line, at in ((text, (20, int(45 * size))), ("Front yard camera 01", (W - int(350 * size), H - 25))):
+        for colour, thick in (((0, 0, 0), 8), ((255, 255, 255), 4)):
+            cv2.putText(img, line, at, cv2.FONT_HERSHEY_SIMPLEX, size, colour, thick, cv2.LINE_AA)
+    return img
+
+
+@pytest.mark.parametrize("light", [0.5, 0.12, 0.06])
+@pytest.mark.parametrize("size", [1.0, 2.0])
+def test_text_on_the_picture_does_not_hide_a_move(light, size):
+    def look(dx, text, seed):
+        return look_at([written_on(at_night(crop(scene(), dx=dx), seed + i, light), text, size) for i in range(8)])
+
+    before = look(0, "2026-12-15 21:02:01", 0)
+    assert judge([before], look(0, "2026-12-15 23:47:33", 50))[0] == "same"
+    assert judge([before], look(100, "2026-12-15 23:47:33", 100))[0] == "moved"
 
 
 # -- recording during a run --------------------------------------------------
@@ -508,6 +615,7 @@ def test_a_run_into_daylight_confirms_the_night_and_teaches_it(run_parts, monkey
     """Starts in a light the view isn't known in; dawn then shows it's the same place."""
     cfg, wall, visits = run_parts
     monkeypatch.setattr(movement, "VIEW_CHECK_SECONDS", 0.05)
+    monkeypatch.setattr(movement, "VIEW_RECHECK_SECONDS", 0.05)
     day, night = crop(scene()), crop(night_world(scene()))
     dawn = np.where(np.arange(W)[None, :, None] < W // 2, night, day)  # both can be recognised in it
     with TrackStore(cfg.folder, create=True) as s:
@@ -527,7 +635,8 @@ def test_a_run_into_daylight_confirms_the_night_and_teaches_it(run_parts, monkey
     time.sleep(0.2)
     with TrackStore(cfg.folder) as s:
         assert s.tracks(DAY)[0].distance().status == "unconfirmed"
-    go(dawn, lambda: rec._writer.view.confirmed)
+    go(night, lambda: not rec._frames and not rec._writer.wants_frames)  # no check sees both
+    go(dawn, lambda: rec._writer._sure)
     rec.close()
     with TrackStore(cfg.folder) as s:
         (track,) = s.tracks(DAY)
@@ -535,6 +644,171 @@ def test_a_run_into_daylight_confirms_the_night_and_teaches_it(run_parts, monkey
         assert [v.id for v in s.views()] == [view.id]
         again, verdict = resolve_view(s, "device:0", night)  # the next night
         assert (again.id, verdict) == (view.id, "same")
+
+
+@pytest.fixture
+def camera(run_parts):
+    """Short runs in front of a calibrated view 1: run(*(frame, seconds, track))
+    returns the status of every visit so far, by track."""
+    cfg, wall, _ = run_parts
+    clock = [0.0]
+    with TrackStore(cfg.folder, create=True) as s:
+        s.calibrate(s.add_view("device:0", crop(scene())).id, RECT, 3, 4)
+
+    def run(*parts, stop="close"):
+        visits = VisitTracker(EventLog(cfg.folder.parent / "ev"), wall, thumbs_dir=lambda d: cfg.folder.parent / "th")
+        rec = MovementRecorder(cfg, "device:0", wall)
+        for frame, seconds, track in parts:
+            for i in range(round(seconds * 10)):
+                clock[0] += 0.1
+                feed(rec, visits, clock[0], frame, *([(track, box_at(-2 + i * 0.05, 7))] if track else []))
+            wait_for(lambda: rec._writer._frames is None and not rec._writer._pending)
+            if track:
+                clock[0] += 10  # that visit is over
+        if stop == "crash":
+            rec._last_frames.clear()  # no last check
+        rec.close()
+        with TrackStore(cfg.folder) as s:
+            return {t.track_id: t.distance().status for t in s.tracks(DAY)}
+
+    run.folder = cfg.folder
+    return run
+
+
+def test_camera_moved_and_the_run_ends_before_the_next_check(camera):
+    assert camera((HERE, 3, 1)) == {1: "complete"}  # the check at the end is the one after it
+    status = camera((HERE, 3, 2), (MOVED, 3, 3))
+    assert (status[2], status[3]) == ("unconfirmed", "unconfirmed")
+    status = camera((MOVED, 3, 4))
+    assert (status[3], status[4]) == ("unconfirmed", "unknown")  # now in a view of its own
+    status = camera((HERE, 3, 5))  # put back
+    assert status == {1: "complete", 2: "unconfirmed", 3: "unconfirmed", 4: "unknown", 5: "complete"}
+
+
+def test_after_a_crash_the_next_run_decides(camera):
+    assert camera((HERE, 3, 1), (HERE, 3, 2), stop="crash") == {1: "unconfirmed", 2: "unconfirmed"}
+    assert camera((HERE, 3, 3), stop="crash") == {1: "complete", 2: "complete", 3: "unconfirmed"}
+    assert camera((MOVED, 3, 4))[3] == "unconfirmed"
+
+
+def test_lights_out_until_the_end_confirms_nothing(camera):
+    assert camera((HERE, 3, 1), (BLACK, 3, 2)) == {1: "unconfirmed", 2: "unconfirmed"}
+    assert camera((BLACK, 3, 3))[3] == "unconfirmed"
+    assert camera((HERE, 3, 4)) == {1: "unconfirmed", 2: "unconfirmed", 3: "unconfirmed", 4: "complete"}
+
+
+def infrared(day):
+    """Other materials look bright, and the lamp lights the middle: nothing matches the day."""
+    blue, _, red = (day[:, :, i].astype(float) for i in range(3))
+    y, x = np.mgrid[:H, :W]
+    lamp = np.exp(-(((x - W / 2) / (W * 0.45)) ** 2 + ((y - H * 0.6) / (H * 0.5)) ** 2))
+    grey = (0.2 * red + 255 - 0.9 * blue).clip(0, 255) * (0.25 + 0.75 * lamp)
+    return cv2.cvtColor(grey.astype(np.uint8), cv2.COLOR_GRAY2BGR)
+
+
+def test_infrared_night_is_not_a_move_and_the_owner_can_say_so(camera, capsys):
+    night = infrared(HERE)
+    assert judge([look_at(HERE)], look_at(night))[0] == "unsure" and look_at(night).light > 60
+    assert camera((HERE, 3, 1), (night, 3, 2), (night, 3, 3))[3] == "unconfirmed"
+    with TrackStore(camera.folder) as s:
+        assert len(s.views()) == 1
+    assert calibrate._not_moved(camera.folder, "device:0", night) == 0
+    assert camera((night, 3, 4)) == {1: "complete", 2: "complete", 3: "complete", 4: "complete"}
+
+
+def test_owner_corrects_a_wrong_move(camera, capsys):
+    """Whatever the pictures say, --not-moved wins, also while yardwatch runs."""
+    camera((HERE, 3, 1))
+    assert camera((MOVED, 3, 2))[2] == "unknown"
+    assert calibrate._not_moved(camera.folder, "device:0", MOVED) == 0
+    assert "part of view 1" in capsys.readouterr().out
+    assert camera((MOVED, 3, 3)) == {1: "complete", 2: "complete", 3: "complete"}
+    with TrackStore(camera.folder) as s:
+        assert [v.id for v in s.views()] == [1]
+    # After a real move, a doubt about the new view is not about the old one.
+    camera((crop(scene(), dy=90), 3, 4))
+    assert calibrate._not_moved(camera.folder, "device:0", BLACK) == 0
+    assert "--not-moved 1" in capsys.readouterr().out
+    with TrackStore(camera.folder) as s:
+        assert len(s.views()) == 2
+    assert calibrate._not_moved(camera.folder, "device:0", BLACK, same_as=99) == 1
+    assert calibrate._not_moved(camera.folder, "device:0", BLACK, same_as=1) == 0
+    with TrackStore(camera.folder) as s:
+        assert len(s.views()) == 1 and s.tracks(DAY)[-1].distance().status == "complete"
+
+
+def test_owner_confirms_in_the_dark_while_yardwatch_runs(run_parts, capsys):
+    """It can't be recognised in the dark, so only what came before is confirmed, and it says so."""
+    cfg, *_ = run_parts
+    start = datetime.now().astimezone() - timedelta(seconds=60)
+    wall = WallClock(live=False, start=start)
+    visits = VisitTracker(EventLog(cfg.folder.parent / "ev"), wall, thumbs_dir=lambda d: cfg.folder.parent / "th")
+
+    def statuses(store):
+        return [t.distance().status for t in store.tracks(start.date(), start.date() + timedelta(days=1))]
+
+    with TrackStore(cfg.folder, create=True) as s:
+        s.calibrate(s.add_view("device:0", HERE, now=start.timestamp()).id, RECT, 3, 4)
+    rec = MovementRecorder(cfg, "device:0", wall)
+    for i in range(30):
+        feed(rec, visits, i * 0.1, BLACK, (1, box_at(-2 + i * 0.05, 7)))
+    wait_for(lambda: rec._writer.view is not None and not rec._writer._pending)
+    assert calibrate._not_moved(cfg.folder, "device:0", BLACK) == 0
+    assert "visits from now on stay unconfirmed" in " ".join(capsys.readouterr().out.split())
+    with TrackStore(cfg.folder) as s:
+        assert statuses(s) == ["complete"]
+    for i in range(1300, 1330):
+        feed(rec, visits, i * 0.1, BLACK, (2, box_at(-2 + (i - 1300) * 0.05, 7)))
+    rec.close()
+    with TrackStore(cfg.folder) as s:
+        assert statuses(s) == ["complete", "unconfirmed"]
+
+
+@pytest.mark.parametrize("broken", ["pictures", "checks"])
+def test_saving_does_not_depend_on_pictures_or_view_checks(run_parts, monkeypatch, caplog, broken):
+    cfg, wall, visits = run_parts
+
+    def fail(*args, **kwargs):
+        raise OSError("no")
+
+    if broken == "pictures":
+        monkeypatch.setattr(TrackStore, "set_background", fail)
+    else:
+        monkeypatch.setattr(movement, "look_at", fail)
+    rec = MovementRecorder(cfg, "device:0", wall)
+    for i in range(60):  # empty for a while, which sends a background picture
+        feed(rec, visits, i * 0.1, HERE, *([(1, box_at(0, 7))] if i >= 30 else []))
+        time.sleep(0.005)
+    wait_for(lambda: rec._writer.view is not None and not rec._writer._pending)
+    with TrackStore(cfg.folder) as s:
+        (track,) = s.tracks(DAY)
+        assert len(track.t) == 15
+    rec.close()
+    assert "could not" in caplog.text
+    with TrackStore(cfg.folder) as s:
+        assert s.tracks(DAY)[0].confirmed == (broken == "pictures")
+
+
+def test_view_merged_under_a_running_recorder(run_parts):
+    cfg, wall, visits = run_parts
+    with TrackStore(cfg.folder, create=True) as s:
+        a = s.add_view("device:0", HERE)
+    rec = MovementRecorder(cfg, "device:0", wall)
+    for i in range(20):
+        feed(rec, visits, i * 0.1, MOVED)
+    wait_for(lambda: rec._writer.view is not None)
+    old = rec._writer.view.id
+    assert old != a.id
+    assert calibrate._not_moved(cfg.folder, "device:0", MOVED) == 0
+    with TrackStore(cfg.folder) as s:
+        other = s.add_view("device:1", crop(scene(5)))
+        s.calibrate(other.id, RECT, 3, 4)
+    for i in range(20, 60):
+        feed(rec, visits, i * 0.1, MOVED, (1, box_at(0, 7)))
+    rec.close()
+    with TrackStore(cfg.folder) as s:
+        (track,) = s.tracks(DAY)
+        assert track.view.id == a.id and track.confirmed and len(track.t) == 20
 
 
 def test_camera_moved_during_a_run(run_parts, monkeypatch, caplog):
@@ -551,11 +825,15 @@ def test_camera_moved_during_a_run(run_parts, monkeypatch, caplog):
     wait_for(lambda: rec._writer.view is not None)
     i = 100
 
+    def sightings():
+        with TrackStore(cfg.folder) as s:
+            return s._db.execute("SELECT since, until FROM sightings ORDER BY until DESC").fetchall()
+
     def step():
         nonlocal i
         i += 1
         feed(rec, visits, i * 0.1, crop(big))
-        return rec._writer._last_look_at > T0.timestamp() + 10  # checked again: still in place
+        return sightings()[0][1] > T0.timestamp() + 10  # checked again: still in place
     wait_for(step)
     i += 100
 
@@ -568,7 +846,7 @@ def test_camera_moved_during_a_run(run_parts, monkeypatch, caplog):
     for j in range(i + 80, i + 90):
         feed(rec, visits, j * 0.1, crop(big, dx=80), (3, box_at(0, 7)))
     rec.close()
-    assert "camera moved during this run" in caplog.text
+    assert "the camera has moved" in caplog.text
     with TrackStore(cfg.folder) as s:
         status = {t.track_id: t.distance().status for t in s.tracks(DAY)}
         assert status == {1: "complete", 2: "unconfirmed", 3: "unknown"}
@@ -823,15 +1101,15 @@ def test_owner_confirms_that_the_camera_did_not_move(site, window, capsys):
     with TrackStore(cfg.movement.folder, create=True) as s:
         view = s.add_view(f"file:{cfg.source}", np.zeros((H, W, 3), np.uint8))
         s.calibrate(view.id, RECT, 3, 4)
-        unsure, verdict = resolve_view(s, f"file:{cfg.source}", crop(scene()))
-        assert verdict == "unsure"
-        s.add(unsure.id, [walk("u")])
+        s.saw_view(view.id, (T0 - timedelta(days=1)).timestamp(), (T0 - timedelta(days=1)).timestamp())
+        s.lost_view(view.id)
+        assert resolve_view(s, f"file:{cfg.source}", crop(scene()))[1] == "unsure"
+        s.add(view.id, [walk("u")])
         assert s.distance("u").status == "unconfirmed"
-    assert calibrate.main(["--config", str(site), "--list"]) == 0
-    assert "unconfirmed: is it view 1?" in capsys.readouterr().out
     assert calibrate.main(["--config", str(site), "--not-moved"]) == 0
     with TrackStore(cfg.movement.folder) as s:
         assert s.distance("u").status == "complete" and len(s.views()) == 1
+        assert resolve_view(s, f"file:{cfg.source}", crop(scene()))[1] == "same"  # and from now on
 
 
 def test_crossed_corners_cannot_be_saved(site, window):
@@ -852,6 +1130,7 @@ def recorded(site):
         s.add(view.id, [walk("v1"), walk("v2", T0 + timedelta(minutes=5), track=2, y=9)])
         s.add(view.id, [walk("t1", y=5.5)], test=True)
         s.calibrate(view.id, RECT, 3, 4)
+        sure(s, view.id)
     return site
 
 
@@ -874,7 +1153,19 @@ def test_map_command_writes_pictures_and_exports(recorded, tmp_path, capsys):
     assert movement_map.main([*args, "--days", "3", "--include-tests", "--export", "json"]) == 0
     data = json.loads((out / "tracks-2026-12-12_to_2026-12-14.json").read_text())
     assert {v["visit"]: v["test"] for v in data} == {"v1": False, "v2": False, "t1": True}
+    assert all(v["position_confirmed"] for v in data)
     assert data[0]["distance_m"] == pytest.approx(4, abs=0.3) and len(data[0]["points"]) == 30
+
+
+def test_map_keeps_unconfirmed_visits_apart(recorded, tmp_path, capsys):
+    with TrackStore(load_config(recorded).movement.folder) as s:
+        s.lost_view(1)
+        s.add(1, [walk("late", T0 + timedelta(days=61))])
+    day = f"{T0 + timedelta(days=61):%Y-%m-%d}"
+    assert movement_map.main(["--config", str(recorded), "--date", day, "--days", "62", "--out", str(tmp_path)]) == 0
+    printed = capsys.readouterr().out
+    assert "2 visits" in printed and "1 unconfirmed visit," in printed
+    assert len(list(tmp_path.glob("*-view1.png"))) == len(list(tmp_path.glob("*-view1-unconfirmed.png"))) == 2
 
 
 def test_heat_is_time_spent():
@@ -968,7 +1259,7 @@ def test_run_on_video_records_a_walk_of_known_length(tmp_path, monkeypatch):
         found = s.tracks(date.today())
         assert found and all(t.view.id == view.id for t in found)  # recognised as the same view
         longest = max(found, key=lambda t: len(t.t))
-        assert longest.distance().metres == pytest.approx(6, abs=0.6)
+        assert longest.distance().metres == pytest.approx(6, abs=0.6) and longest.confirmed
         assert longest.t[-1] - longest.t[0] > 5  # up to the end: closing flushes the rest
     trail = sv.ColorPalette.DEFAULT.by_idx(longest.track_id).as_bgr()
     feet = 200 + ph

@@ -6,19 +6,24 @@ jobs: recognising the camera view, background pictures, deleting old tracks.
 Nothing in here may stop detection or the alarm, so errors are logged and the
 loop carries on.
 
-Camera views: a second into each run, the picture is compared with the views
-already known for this source (see views.py), and the matching one is used again
-with its calibration. The check is repeated every few minutes. That teaches the
-view what it looks like as the light changes, so it is recognised at night too;
-it settles a view that was unsure at the start; and it notices a camera that
-moves during a run.
+Camera views: a second into each run, every minute, and when it stops, the
+picture is compared with the views already known for this source (see views.py).
+One rule decides which visits can be trusted: the view must have been recognised
+before the visit and after it, and by every check in between. Those stretches are
+stored as sightings (TrackStore.saw_view); a visit outside them is unconfirmed,
+so there is nothing to take back when a check fails or never happens. The last
+check of one run and the first of the next bridge the time in between.
+
+A run that starts in a light the view isn't known in (at night, say) can't be
+placed yet. Its checks are still compared with each other, and if a later one is
+recognised, all since the first belong to that view too. The view then also
+learns what it looks like in that light.
 """
 
 from __future__ import annotations
 
 import logging
 import math
-import sqlite3
 import threading
 import time
 import uuid
@@ -35,9 +40,8 @@ from .config import MovementConfig
 from .events import WallClock
 from .floor import GAP_SECONDS, foot_point
 from .tracks import TrackStore, View, VisitPoints
-from .views import EXACT, MOVED_AWAY, NEW, SAME, UNSURE, Look, confirm_view, judge, look_at, resolve_view, view_shift
-
-__all__ = ["MovementRecorder", "resolve_view", "view_shift"]
+from .views import EXACT, MOVED_AWAY, NEW, SAME, UNSURE, Look, find_view, judge, look_at, new_view
+from .visits import VisitTracker
 
 log = logging.getLogger(__name__)
 
@@ -46,8 +50,9 @@ PRUNE_SECONDS = 3600.0
 MAX_PENDING_POINTS = 50_000  # kept in memory if the disk can't be written; over 2 h of one person
 VIEW_SETTLE_SECONDS = 1.0  # webcams start dark; wait before looking at the view
 VIEW_FRAMES = 8  # averaged for each look at the view
-VIEW_CHECK_SECONDS = 300.0
-VIEW_RECHECK_SECONDS = 30.0  # before believing that the camera moved during a run
+LAST_FRAMES = 4  # and for the one when the run ends
+VIEW_CHECK_SECONDS = 60.0
+VIEW_RECHECK_SECONDS = 20.0  # after one that didn't recognise the view, or failed
 NEW_LIGHT = 1.4  # remember a view again when it is this many times brighter or darker
 EMPTY_CHECKS = 10  # checks in a row without anybody before a picture counts as empty
 
@@ -72,11 +77,14 @@ class _Writer:
         self._pending: dict[str, VisitPoints] = {}
         self._pending_points = 0
         self._refused: set[str] = set()
-        self._frames: tuple[list[np.ndarray], float, bool] | None = None
+        self._frames: tuple[list[np.ndarray], float, float, bool] | None = None
         self._background: np.ndarray | None = None
-        self._last_look: Look | None = None  # the newest one known to be this view
-        self._last_look_at = 0.0  # wall clock
-        self._seen_moved = False
+        # The latest checks that all saw the same position, whichever that is.
+        self._same_since: float | None = None  # wall clock
+        self._last_look: Look | None = None
+        self._new_looks: list[Look] = []  # to teach the view, once it is known
+        self._sure = False  # that position is self.view
+        self._exact = False  # and the last look fits it well enough to teach it
         self._next_check = math.inf
         self._store: TrackStore | None = None
         self._last_prune = -math.inf
@@ -101,9 +109,10 @@ class _Writer:
             entry.points.extend(points)
             self._pending_points += len(points)
 
-    def give_frames(self, frames: list[np.ndarray], taken_at: float, empty: bool) -> None:
+    def give_frames(self, frames: list[np.ndarray], started_at: float, taken_at: float, empty: bool) -> None:
+        """`started_at`: the first frame of the run, `taken_at`: the last of these."""
         self.wants_frames = False
-        self._frames = (frames, taken_at, empty)
+        self._frames = (frames, started_at, taken_at, empty)
 
     def set_background(self, frame: np.ndarray) -> None:
         self._background = frame
@@ -134,20 +143,21 @@ class _Writer:
     def _work(self) -> None:
         if self._store is None:
             self._store = TrackStore(self.cfg.folder, create=True)
+        # Positions come first, and don't wait for anything that can go wrong below.
+        if self.view is not None:
+            self._save(self._store)
         given = self._frames
         if given is not None:
-            if self.view is None:
-                self._find_view(self._store, *given)
-            else:
-                self._save(self._store)  # these belong to the view as it was
-                self._check_view(self._store, *given)
+            self._look(self._store, *given)
             if self._frames is given:
                 self._frames = None
-        if self.view is not None:
-            if self._background is not None:
-                self._store.refresh_background(self.view.id, self._background)
-                self._background = None
             self._save(self._store)
+        if self._background is not None and self.view is not None:
+            background, self._background = self._background, None
+            try:
+                self._store.refresh_background(self.view.id, background)
+            except Exception:
+                log.exception("could not save the background picture; the old one stays")
         if time.monotonic() >= self._next_check:
             self._next_check = time.monotonic() + VIEW_CHECK_SECONDS
             self.wants_frames = True
@@ -175,9 +185,9 @@ class _Writer:
                     if newer is not None:
                         v.points.extend(newer.points)
                     self._pending[v.visit_id] = v
-            if isinstance(e, sqlite3.IntegrityError) and self.view.id not in {v.id for v in store.views()}:
-                # Another program deleted or merged the view: look again which one this is.
-                self.view, self.wants_frames = None, True
+            if isinstance(e, KeyError):
+                # Another program deleted the view: look again which one this is.
+                self.view, self._last_look, self._sure, self.wants_frames = None, None, False, True
             raise
         with self._lock:
             self._pending_points -= size
@@ -186,66 +196,89 @@ class _Writer:
             log.error("visit %s was already recorded by another yardwatch run started in the same second; "
                       "its positions are not saved and its distance is unknown", visit_id)
 
-    def _find_view(self, store: TrackStore, frames: list[np.ndarray], taken_at: float, empty: bool) -> None:
-        view, verdict = resolve_view(store, self.source, frames, empty=empty)
-        if verdict == MOVED_AWAY:
-            log.warning("the camera has moved: movement starts a new view (%d). "
-                        "Run yardwatch-calibrate to measure distances in it.", view.id)
-        elif not view.confirmed:
-            log.warning("can't tell if the camera moved (different light?): distances are marked as "
-                        "unconfirmed until that is clear. If it did not move, run: yardwatch-calibrate "
-                        "--not-moved. If it did, run: yardwatch-calibrate --new-view")
-        else:
-            log.info("movement view=%d (%s, %s)", view.id, verdict,
-                     "calibrated" if view.plane else "not calibrated, distances unknown")
-        self.view = view
-        self._seen_moved = False
+    def _look(self, store: TrackStore, frames: list[np.ndarray], started_at: float, taken_at: float,
+              empty: bool) -> None:
+        """One check of the view. If it fails, positions go to the last known view, unconfirmed."""
         self._next_check = time.monotonic() + VIEW_CHECK_SECONDS
-        self._remember(store, look_at(frames), taken_at, exact=verdict in (NEW, UNSURE, MOVED_AWAY))
+        try:
+            self._check_view(store, frames, look_at(frames), started_at, taken_at, empty)
+        except Exception:
+            self._next_check = time.monotonic() + VIEW_RECHECK_SECONDS
+            self._last_look, self._sure = None, False
+            if self.view is None:
+                known = store.views(self.source)
+                nothing = Look(0.0, np.zeros((0, 2), np.float32), np.zeros((0, 32), np.uint8))
+                self.view = known[0] if known else store.add_view(self.source, frames[-1], look=nothing)
+            store.lost_view(self.view.id)
+            log.exception("could not check the camera view; distances stay unconfirmed until that works")
 
-    def _remember(self, store: TrackStore, look: Look, taken_at: float, exact: bool) -> None:
-        self._last_look_at = taken_at
-        if not exact and self._last_look is not None:
-            return  # near enough to be the same view, but errors must not add up
-        self._last_look = look
-        if not exact:
-            return
-        lights = [old.light for old in store.looks(self.view.id)]
-        if all(max(look.light, old, 1) / max(min(look.light, old), 1) >= NEW_LIGHT for old in lights):
-            store.add_look(self.view.id, look)
+    def _check_view(self, store: TrackStore, frames: list[np.ndarray], look: Look, started_at: float,
+                    taken_at: float, empty: bool) -> None:
+        first, was_sure = self.view is None, self._sure
+        h, w = frames[-1].shape[:2]
+        view, verdict = find_view(store, self.source, look, (w, h))
+        # The last look is a minute old, so this works across dusk and dawn.
+        linked, shift = judge([self._last_look], look) if self._last_look is not None else (UNSURE, None)
+        linked = linked == SAME
+        if verdict == UNSURE and linked and was_sure:
+            view, verdict = store.view(self.view.id), SAME
+        # During a run, something large in the way could look like a move: it takes two checks.
+        if verdict == NEW or (verdict == MOVED_AWAY and (first or (linked and not was_sure))):
+            view = new_view(store, self.source, frames[-1], look, empty)
+            if verdict == MOVED_AWAY:
+                log.warning("the camera has moved: movement starts a new view (%d). Run yardwatch-calibrate to "
+                            "measure distances in it. If it did not move, run: yardwatch-calibrate --not-moved",
+                            view.id)
+        self._sure = view is not None and verdict != UNSURE
+        view = view or self.view
+        same_view = not first and view.id == self.view.id
 
-    def _check_view(self, store: TrackStore, frames: list[np.ndarray], taken_at: float, empty: bool) -> None:
-        """The periodic check during a run."""
-        self.view = store.view(self.view.id)  # it may have been calibrated or confirmed meanwhile
-        look = look_at(frames)
-        verdict, shift = judge(store.looks(self.view.id), look)
-        if verdict == UNSURE:
-            # The last look is from minutes ago, so this works across dusk and dawn.
-            verdict, shift = judge([self._last_look], look)
-        if verdict == MOVED_AWAY:
-            if not self._seen_moved:  # something large may be in the way: look again
-                self._seen_moved = True
+        if first and self._same_since is None and taken_at - started_at < 10:
+            self._same_since = started_at  # this check speaks for the moments before it
+        elif not (linked if not was_sure else self._sure and same_view):
+            self._same_since = taken_at
+        if not linked:
+            self._last_look, self._new_looks, self._exact = look, [look], False
+        elif shift <= EXACT:  # no more than that, or errors would add up
+            self._last_look = look
+            if _new_light(look, self._new_looks):
+                self._new_looks.append(look)
+
+        if self._sure:
+            if not same_view:
+                store.use_view(view.id)
+            store.saw_view(view.id, self._same_since, taken_at, self.run_id)
+            self._teach(store, view, look)
+            if not (was_sure and same_view):
+                log.info("movement view=%d recognised (%s)", view.id,
+                         "calibrated" if view.plane else "not calibrated, distances unknown")
+        else:
+            self._exact = False
+            store.lost_view(view.id, moved=verdict == MOVED_AWAY)
+            if was_sure or first:
                 self._next_check = time.monotonic() + VIEW_RECHECK_SECONDS
-                return
-            log.warning("the camera moved during this run")
-            store.doubt_visits(self.view.id, self._last_look_at)
-            self._find_view(store, frames, taken_at, empty)
+                log.warning("can't recognise the camera view (different light, or it moved?): distances stay "
+                            "unconfirmed until that is clear. If it did not move, run: yardwatch-calibrate "
+                            "--not-moved. If it did, run: yardwatch-calibrate --new-view")
+        self.view = view
+
+    def _teach(self, store: TrackStore, view: View, look: Look) -> None:
+        """Let the view learn what it looks like in this light."""
+        known = store.looks(view.id)
+        verdict, shift = judge(known, look)
+        if verdict == SAME and shift <= EXACT:
+            self._last_look, self._exact = look, True
+        elif not (verdict == UNSURE and self._exact and self._last_look is look):
             return
-        self._seen_moved = False
-        if verdict != SAME:
-            return
-        self._remember(store, look, taken_at, exact=shift <= EXACT)
-        if self.view.confirmed:
-            return
-        for known in store.views(self.source):
-            if known.confirmed and judge(store.looks(known.id), look)[0] == SAME:
-                self.view = confirm_view(store, self.view, known.id)
-                log.info("the camera has not moved: distances are confirmed (view %d)", known.id)
-                return
-        if judge(store.looks(self.view.assumed_view), look)[0] == MOVED_AWAY:
-            self.view = store.separate_view(self.view.id)
-            log.warning("the camera did move before this run: view %d is a new, uncalibrated one. "
-                        "Run yardwatch-calibrate to measure distances in it.", self.view.id)
+        for new in self._new_looks:
+            if _new_light(new, known):
+                store.add_look(view.id, new)
+                known.append(new)
+        self._new_looks = [look]
+
+
+def _new_light(look: Look, known: list[Look]) -> bool:
+    return all(max(look.light, old.light, 1) / max(min(look.light, old.light), 1) >= NEW_LIGHT for old in known)
 
 
 # -- the main loop's side ----------------------------------------------------
@@ -267,7 +300,8 @@ class MovementRecorder:
         self._colors: dict[str, tuple[int, int, int]] = {}
         self._first_ts: float | None = None
         self._frames: list[np.ndarray] = []  # for the writer's next look at the view
-        self._last_frame: tuple[float, np.ndarray] | None = None
+        self._last_frames: deque[np.ndarray] = deque(maxlen=LAST_FRAMES)
+        self._last_ts = 0.0
         self._empty_checks = 0
         self._background_sent = False
         self._last_error = float("-inf")
@@ -294,9 +328,8 @@ class MovementRecorder:
         if self._writer is None:
             return
         try:
-            if self._last_frame is not None and self._writer.view is None and self._writer.wants_frames:
-                ts, frame = self._last_frame  # a run too short for the usual look
-                self._writer.give_frames(self._frames or [frame], self.wall(ts).timestamp(), False)
+            if self._last_frames:  # the visits since the last check need one after them
+                self._give_frames(self._last_ts, list(self._last_frames))
             self._writer.close()
         except Exception:
             self._log_error("closing movement failed")
@@ -340,7 +373,8 @@ class MovementRecorder:
                 del self._trails[visit_id], self._colors[visit_id]
 
     def _look_at_view(self, ts: float, frame: np.ndarray, empty: bool) -> None:
-        self._last_frame = (ts, frame)
+        self._last_ts = ts
+        self._last_frames.append(frame)
         self._empty_checks = self._empty_checks + 1 if empty else 0
         if self._first_ts is None:
             self._first_ts = ts
@@ -349,12 +383,16 @@ class MovementRecorder:
         if self._writer.wants_frames:
             self._frames.append(frame)
             if len(self._frames) >= VIEW_FRAMES:
-                self._writer.give_frames(self._frames, self.wall(ts).timestamp(), self._empty_checks >= EMPTY_CHECKS)
+                self._give_frames(ts, self._frames)
                 self._frames = []
         if not self._background_sent and self._empty_checks >= EMPTY_CHECKS:
             # Once per run, so the picture stays current and nobody stays in it.
             self._background_sent = True
             self._writer.set_background(frame)
+
+    def _give_frames(self, ts: float, frames: list[np.ndarray]) -> None:
+        self._writer.give_frames(frames, self.wall(self._first_ts).timestamp(), self.wall(ts).timestamp(),
+                                 self._empty_checks >= EMPTY_CHECKS)
 
     def _grow_trail(self, visit_id: str, track_id: int, ts: float, x: float, y: float, visible: bool) -> None:
         trail = self._trails.get(visit_id)

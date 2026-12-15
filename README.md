@@ -394,7 +394,7 @@ right, press `s`. `u` undoes a corner, `x` swaps the two sides, `r` starts over,
 |---|---|
 | `12 m` | measured |
 | `at least 12 m` | part of the walk couldn't be measured: too far away, near the horizon, feet out of the picture, or out of sight for a while |
-| `12 m (unconfirmed)` | the camera may have moved since it was calibrated, so this may be wrong; see below |
+| `12 m (unconfirmed)` | not certain (yet) that the camera was where it was calibrated, so this may be wrong; see below |
 | `unknown` | not calibrated, or nothing could be measured |
 
 A total is only as good as its worst visit: one "at least" makes it "at least".
@@ -402,30 +402,47 @@ A total is only as good as its worst visit: one "at least" makes it "at least".
 ### If the camera moves
 
 Old paths and measurements don't fit a moved camera, so everything is kept per
-**view**: one source in one position. At the start of each run and every 5
-minutes, yardwatch compares the picture with the views it knows:
+**view**: one source in one position. When a run starts, every minute, and when
+it stops, yardwatch compares the picture with the views it knows.
 
-- **Same position:** it carries on with that view and its calibration. This also
+**A distance is only confirmed if the view was recognised both before and after
+the visit, and by every check in between.** Until then it reads "(unconfirmed)",
+so that is normal for a visit of the last minute. After a crash, the first check
+of the next run counts as the one after.
+
+- **Recognised:** it carries on with that view and its calibration. This also
   works if the camera was nudged back to an earlier position.
-- **Moved:** it logs a warning and starts a new view, uncalibrated until you run
-  `yardwatch-calibrate` again. `yardwatch-map` draws each view separately.
-- **Can't tell:** usually the first time it starts in the dark. It borrows the
-  calibration, marks distances "(unconfirmed)", and logs a warning.
+- **Moved** (the same scene, shifted): it logs a warning and starts a new view,
+  uncalibrated until you run `yardwatch-calibrate` again.
+- **Can't tell:** the picture has nothing in common with the known ones. That
+  can be the first night, a switch to infrared, something in the way, or a camera
+  pointed somewhere else entirely. It logs a warning, stays with the last view,
+  and leaves distances unconfirmed.
 
-Night is sorted out by itself if one run lasts from day into night or from night
-into day: yardwatch then learns what the view looks like in the dark, confirms
-the distances of that run, and recognises the view the next night. If you only
-ever run it at night, tell it once:
+`yardwatch-map` draws each view separately, and unconfirmed visits apart from the
+others (`...-unconfirmed.png`).
+
+Night sorts itself out if the light changes slowly during one run: yardwatch then
+learns what the view looks like in the dark, and recognises it the next night. If
+it only ever runs at night, or the camera switches to infrared, tell it once,
+while it is dark:
 
 ```bash
 uv run yardwatch-calibrate --not-moved      # the camera is where it was
+uv run yardwatch-calibrate --not-moved 1    # the same, and it is still view 1
 uv run yardwatch-calibrate --new-view       # it moved: calibrate again
 uv run yardwatch-calibrate --list           # show the views
 ```
 
-If the camera moves during a run, visits since the last check stay unconfirmed.
-Very small shifts (under 1.5% of the picture width) count as not moved. To
-recognise a view, only image features are stored, not extra pictures.
+`--not-moved` confirms the visits since yardwatch last saw the camera move. Your
+word counts more than the pictures: it also takes back a wrongly started view,
+by making it part of the earlier one again, which can't be undone.
+
+What this can't notice: shifts under 1.5% of the picture width, and a camera that
+is moved and put back between two checks. The top and bottom sixth of the picture
+are ignored, because many cameras write the time there; larger text than that can
+make a dark view unrecognisable. Only image features are stored to recognise a
+view, not extra pictures.
 
 ### Accuracy and limits
 
