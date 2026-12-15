@@ -366,26 +366,40 @@ night_vision:
 
 - **Switching:** on after the picture has been below `dark_below` for
   `hold_seconds`, off after it has been above `bright_above` for as long. The
-  gap and the wait stop it flipping at dusk or when a car passes.
+  gap and the wait stop it flipping at dusk or when a car passes. If the
+  camera drops out, the wait starts again.
 - **Seeing which mode is active:** the preview's status bar shows
   `NIGHT VISION (auto)`. The log has a line at each switch, and every `stats`
   line ends with `night_vision=auto:on` or `auto:off`.
-- **Daylight:** frames go through untouched, so detection is exactly as before.
+- **Daylight:** with `auto` switched off by daylight, frames go through
+  untouched, so detection is exactly as before.
+- **A light comes on at night:** detection gets the camera's own picture as soon
+  as it's brighter than `bright_above`, without waiting for `hold_seconds`. The
+  same goes for `mode: on` in daylight. Only the preview may still be
+  brightened a little.
 - **Evidence:** clips, snapshots and thumbnails always show what the camera saw,
   never the brightened picture.
 
 ### How much it helps
 
 A little. Measured with `yolo26n` at the stock confidence (0.45) on real night
-footage, not darkened daylight, using images that weren't used to choose the settings:
+footage, not darkened daylight:
 
 | Test | Off | On |
 |---|---|---|
 | Labelled people found, street cameras at night (1,319 images, 4,219 people, many small or far away) | 35.5% | 38.7% |
 | Detections that match no labelled person, same images | 82 | 93 |
 | Person-free parts of night images with a false person (2,500) | 4 | 4 |
-| Checks that saw someone in dark video of people walking, running or standing (300 clips) | 44% | 49% |
-| Same, walking clips only | 54% | 59% |
+| Checks that saw someone in dark video of people walking, running or standing (300 clips, all checks pooled) | 44% | 49% |
+| Checks that reported more than one person, same video | 1.36% | 1.54% |
+| Walking clips only: share of checks that saw someone, averaged per clip | 54% | 59% |
+
+**False alarms: expect no improvement, and possibly slightly more.** Detections
+that match nobody went up from 82 to 93, and checks reporting more than one
+person from 1.36% to 1.54%. Some of those may be real people that weren't
+labelled, or a second person in the clip, but some are mistakes. The
+person-free test showed no increase, but it used still pictures. An alarm needs
+several checks in a row, and false alarms over a whole night weren't measured.
 
 How dark it is matters far more than the enhancement. In the dark video clips,
 with night vision on:
@@ -400,17 +414,32 @@ with night vision on:
 So `yardwatch-check` warns when the picture is below 20. Brightness is only a
 rough guide: a small, distant or half-hidden person can be missed in any light.
 
-**How far to trust this:** the footage is real, but it isn't from a C920 or
-your yard. The street cameras are better than a webcam, and the video is
-low-resolution with people fairly close. Do a
+**How far to trust this:**
+
+- The footage is real, but it isn't from a C920 or your yard. The street
+  cameras are better than a webcam, and people in the video are fairly close.
+- The test data wasn't fully separate from the data used to choose the settings.
+  The street images had been scored once before the last setting (the limit on
+  brightening) was changed, and the person-free parts were drawn from all the
+  images, including ones used for tuning. The clips were meant to be different
+  from the tuning clips, but the saved results don't record which were used.
+- The video is only 426 pixels wide, and the noise blur is skipped on pictures
+  that small. The blur a 720p webcam gets was tested on still images, never on
+  video.
+
+Do a
 [walk test](#walk-test-the-end-to-end-check) after dark to find out what your
 camera sees.
 
 Also tried, and not used:
 
-- **Local contrast (CLAHE) and stronger brightening** look good, but found fewer
-  people than the gentle version. CLAHE also added a few false people.
-- **Averaging several frames** to remove noise lost detections of moving people.
+- **Local contrast (CLAHE):** added to a near-identical version of the current
+  method, it found fewer people (37.3% instead of 38.5%) but also made fewer
+  unmatched detections (77 instead of 94; 82 with no enhancement). Finding
+  people was given priority.
+- **Stronger brightening** found fewer people in the dark video.
+- **Averaging several frames** to remove noise found walking and running people
+  less often than the current method.
 
 Data: [LLVIP](https://bupt-ai-cz.github.io/LLVIP/) (Jia et al., ICCV 2021,
 non-commercial use) and [ARID](https://xuyu0010.github.io/arid) (Xu et al.,

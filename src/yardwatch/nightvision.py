@@ -30,6 +30,7 @@ log = logging.getLogger(__name__)
 # (average brightness to lift towards, 0-255; strongest gamma allowed)
 DETECT_LIFT = (45.0, 0.7)
 SHOW_LIFT = (90.0, 0.35)
+MAX_GAP_SECONDS = 2.0  # longer without a frame and the hold time starts over
 TOO_DARK = 20.0  # below this, people were often missed even with enhancement
 BLUR_SIGMA = 1.2  # softens sensor noise; for a 1280-pixel-wide frame, scaled for others
 
@@ -59,7 +60,9 @@ def lift(image: np.ndarray, luma: float, target: float, min_gamma: float) -> np.
 
 class DarkSwitch:
     """Decides when it's night. Two thresholds and a hold time (hysteresis), so
-    dusk, a passing car or the black first frames of a webcam don't flip it."""
+    dusk, a passing car or the black first frames of a webcam don't flip it.
+    The hold time needs a steady run of frames: time with no picture (a camera
+    dropout) isn't evidence, so it starts the wait again."""
 
     def __init__(self, dark_below: float, bright_above: float, hold_seconds: float) -> None:
         self.dark_below = dark_below
@@ -67,8 +70,12 @@ class DarkSwitch:
         self.hold_seconds = hold_seconds
         self.dark = False
         self._since: float | None = None  # when the picture first disagreed with `dark`
+        self._last: float | None = None  # previous frame
 
     def update(self, ts: float, luma: float) -> bool:
+        if self._last is not None and ts - self._last > MAX_GAP_SECONDS:
+            self._since = None
+        self._last = ts
         crossed = luma > self.bright_above if self.dark else luma < self.dark_below
         if not crossed:
             self._since = None
@@ -123,9 +130,13 @@ class NightVision:
             for_detection = detecting and self.cfg.enhance_detection
             if not self.active or not (for_detection or showing):
                 return NightView(image, image)
-            soft = soften(image)
+            # A light can come on while the mode is still active (hold time, or
+            # mode: on). The blur caused extra wrong detections on bright frames,
+            # so those go to the detector as they are.
+            bright = self.luma > self.cfg.bright_above
+            soft = image if bright else soften(image)
             return NightView(
-                detect=lift(soft, self.luma, *DETECT_LIFT) if for_detection else image,
+                detect=lift(soft, self.luma, *DETECT_LIFT) if for_detection and not bright else image,
                 show=lift(soft, self.luma, *SHOW_LIFT) if showing else image,
             )
         except Exception:
