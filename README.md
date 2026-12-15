@@ -105,8 +105,54 @@ Your other areas are shown faintly for reference.
 | Left click | add a point |
 | `u` / right click | undo last point |
 | `r` | reset |
+| `f` | find the floor for you (below) |
+| `e` | adjust the corners (below) |
 | `s` | save |
 | `q` / `Esc` | quit |
+
+### Let it find the floor
+
+Instead of clicking every corner, press `f`. After a second or so the ground
+surfaces in the picture (lawn, driveway, path, paving, indoor floor, ...) are
+tinted and named.
+
+1. **Choose:** click a surface to choose it, click again to take it back. Choose
+   as many as you like; the yellow line shows the outline you'd get. `Enter`
+   accepts it, `Esc` goes back without changing anything.
+2. **Trim** it to the part you want watched:
+
+| Input | Action |
+|---|---|
+| Drag a corner | move it |
+| Click on the outline | add a corner there |
+| Right click a corner | delete it |
+| `c` | cut a part away: click around it, then `Enter` |
+| `k` | keep only a part: click around it, then `Enter` |
+| `u` | undo |
+| `e` | go back to adding corners by clicking |
+
+3. `s` saves, as usual. `e` gives you the same trimming tools on an outline you
+   drew by hand.
+
+Good to know:
+
+- **The names are guesses.** One driveway can show up as two or three pieces
+  ("driveway/road" and "bare ground"). Click each piece; they're joined. The
+  street in front may be included too: cut it off.
+- **Parked cars, tables, people:** the area test uses a person's feet, so gaps
+  inside the floor are filled, and the ground an object stands on is included
+  where there's chosen floor on both sides of it. The upper part of a car isn't
+  included: feet that seem to be "on the roof" belong to someone further away.
+  Flower beds and ponds completely surrounded by floor are included as well,
+  because an area can't have holes. To leave one out, cut from the edge to it.
+- **Surfaces that don't touch:** small gaps are joined. If the gap is bigger,
+  only the largest piece is used and the editor says so. Draw the other piece as
+  a second area (`--area side --alarm`).
+- **Use daylight.** It looks at one picture, so a dark or blurred one gives poor
+  results.
+- The first use downloads a 36 MB model to `models/`. If that fails or no floor
+  is found, carry on clicking corners. The model is unloaded straight after, so
+  it costs nothing while watching.
 
 Saving writes the area to `areas:` in `config.yaml`, keeping your comments. It
 also writes `zone_reference.jpg`, a picture with all areas drawn on it.
@@ -195,7 +241,7 @@ where they should. Nudge the camera back, or redraw:
 | Key | Action |
 |---|---|
 | `Enter` / `Space` / `K` | keep the areas and start watching |
-| `E` | draw a new alarm area on the current frame (the old outline is shown for reference); `S` saves, `Q` goes back |
+| `E` | draw a new alarm area on the current frame (the old outline is shown for reference); `F` finds the floor, `S` saves, `Q` goes back |
 | `1`–`9` | draw a new version of area N (listed on screen) |
 | `Q` / `Esc` | quit without watching |
 
@@ -399,6 +445,7 @@ Covered without a camera:
 - clip timing: pre/post-roll, merging, splitting, pruning; retention; the report
 - a real ffmpeg recording with a synthetic tone in place of the microphone
 - the startup area check and the editor, driven by scripted keys and clicks
+- floor detection: masks to outlines, cutting and corner edits, and failed or cancelled downloads (with a fake model)
 - config bootstrap from the example; the settings-you're-missing list
 - `yardwatch-check` steps (recording uses synthetic frames and a tone)
 - the walk test end to end on a generated video, and its timeline
@@ -410,7 +457,10 @@ config.example.yaml         stock settings, copied to config.yaml on first run
 config.yaml                 your settings and areas (not in git)
 src/yardwatch/
   app.py                    main loop, CLI (yardwatch)
-  zone_tool.py              area editor (yardwatch-zone)
+  zone_tool.py              area editor window (yardwatch-zone)
+  area_editor.py            what the editor's clicks and keys do, without the window
+  floor.py                  finds ground surfaces in a frame (used by the editor only)
+  polygon.py                masks → small outlines, cutting, corner edits
   startup.py                live keep-or-redraw area check before watching
   report.py                 Markdown activity report (yardwatch-report)
   check.py                  readiness and permission check (yardwatch-check)
