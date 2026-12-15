@@ -113,6 +113,16 @@ class MovementConfig(_Strict):
     trail_seconds: float = Field(10.0, ge=0)
 
 
+class PeopleConfig(_Strict):
+    # Recognise people who come back, by their looks.
+    enabled: bool = True
+    # Also compare faces, when one is large and clear enough.
+    faces: bool = False
+    folder: Path = Path("people")
+    # Visits, vectors and pictures older than this are deleted.
+    retention_days: float = Field(30.0, gt=0)
+
+
 class TriggerConfig(_Strict):
     frames_to_trigger: int = Field(5, ge=1)
     miss_tolerance: int = Field(0, ge=0)
@@ -221,6 +231,7 @@ class AppConfig(_Strict):
     arming: ArmingConfig = ArmingConfig()
     movement: MovementConfig = MovementConfig()
     night_vision: NightVisionConfig = NightVisionConfig()
+    people: PeopleConfig = PeopleConfig()
 
     @field_validator("areas")
     @classmethod
@@ -246,6 +257,7 @@ class AppConfig(_Strict):
         data.events.folder = anchor(data.events.folder)
         data.arming.state_file = anchor(data.arming.state_file)
         data.movement.folder = anchor(data.movement.folder)
+        data.people.folder = anchor(data.people.folder)
         model_path = Path(data.model.path).expanduser()
         # A bare name like "yolo26n.pt" is left alone so ultralytics can resolve it.
         if not model_path.is_absolute() and model_path.parent != Path("."):
