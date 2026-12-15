@@ -908,9 +908,9 @@ def test_command_says_if_traces_are_left(site, capsys, monkeypatch, folder, name
 
 def test_delete_faces_command_says_what_happens_next(site, capsys):
     code, out = tool(site, capsys, "delete-faces")
-    assert code == 0 and "until it is restarted" in out and "still on" not in out
-    site[0].write_text(site[0].read_text().replace("faces: false", "faces: true"))
-    assert "still on in config.yaml" in tool(site, capsys, "delete-faces")[1]
+    assert code == 0 and "until it is restarted" in out and "still on in your settings" in out
+    site[0].write_text(site[0].read_text().replace("faces: true", "faces: false"))
+    assert "still on" not in tool(site, capsys, "delete-faces")[1]
 
 
 def test_only_confirmed_heights_are_shown(site, capsys):
@@ -973,7 +973,7 @@ def test_old_configs_load_with_people_defaults(tmp_path):
     path = make_user_config(tmp_path / "config.yaml")
     path.write_text(path.read_text().split("\npeople:")[0])
     cfg = load_config(path)
-    assert cfg.people.enabled and not cfg.people.faces and cfg.people.folder == tmp_path.resolve() / "people"
+    assert cfg.people.enabled and cfg.people.faces and cfg.people.folder == tmp_path.resolve() / "people"
 
 
 # -- everything together -----------------------------------------------------

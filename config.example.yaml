@@ -146,11 +146,12 @@ night_vision:
   hold_seconds: 5         # must stay that way this long, so headlights don't flip it
 
 people:
-  # Recognises people who come back, by clothes and build: uv run yardwatch-people
+  # Recognises people who come back, by clothes, build and face: uv run yardwatch-people
   # Kept on this Mac only. false turns it off.
   enabled: true
-  # Also compares faces. Face data is sensitive, and using it is restricted by
-  # law in many places, so this is off until you turn it on.
-  faces: false
+  # Also compares faces, when one is large and clear enough. Face data is
+  # sensitive, and using it is restricted by law in many places. false turns it
+  # off; then run `uv run yardwatch-people delete-faces`.
+  faces: true
   folder: people
   retention_days: 30      # older visits, pictures and vectors are deleted

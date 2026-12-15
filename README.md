@@ -16,8 +16,8 @@ It also keeps a record of who came by:
   the time they spent in each.
 - **Movement:** the line each person walked, for path pictures, heatmaps and
   (once you calibrate the floor) metres walked.
-- **People:** who came back, judged by clothes and build, and by face if you turn
-  that on. You can look somebody up, name them and correct mistakes.
+- **People:** who came back, judged by clothes, build and (when it's clear enough)
+  face. You can look somebody up, name them and correct mistakes.
 - **A daily report** in Markdown, built from a JSON-lines activity log, ready to
   paste into an LLM for review.
 
@@ -787,7 +787,7 @@ says that too, and yardwatch clears them within the hour or at its next start.
   height in any earlier visit of a person, the match is "possibly" at most, even
   with the same face. It is only used against a match, because many people are
   equally tall.
-- **Face**, only if you set `people.faces: true`. The face must be at least 40
+- **Face**, unless you set `people.faces: false`. The face must be at least 40
   pixels wide and turned to the camera, which at 1280x720 means that the person
   nearly fills the height of the picture. A clear face match counts on any day and
   in any clothes.
@@ -829,7 +829,7 @@ doesn't mean "wasn't here". Every wrong match also makes the next one likelier, 
 correct them.
 
 - **Other clothes:** 0.4% of pairs in different clothes scored as the same person.
-  Without faces, yardwatch does not recognise people who changed.
+  Without a clear face, yardwatch does not recognise people who changed.
 - **Small people:** 100 pixels tall is the minimum. 2 in 5 MEVID visits had too few
   good pictures and were left out; in yardwatch those read "no clear picture".
 - **Night is not measured on real pictures.** With daylight pictures darkened and
@@ -888,7 +888,7 @@ data about people who haven't agreed to it.
 - Off: `people.enabled: false`. What was saved before is still deleted when it gets
   older than `people.retention_days`, as long as yardwatch runs now and then. Delete everything: stop yardwatch and delete the
   `people/` folder.
-- Faces are off by default. After turning them off again, run
+- Faces are on by default. To stop using them, set `people.faces: false` and run
   `uv run yardwatch-people delete-faces`. A running yardwatch then stops saving faces
   at once; changed settings count from its next start.
 - The log has the numbers of people, never their names.
@@ -898,7 +898,7 @@ data about people who haven't agreed to it.
 > **Legal note.** The rules on recording and recognising people near your home
 > vary by country. Biometric data such as face vectors often has much stricter
 > rules than video, especially where the camera sees the street or a neighbour.
-> Check what applies to you before you use this, and before turning on faces.
+> Check what applies to you before you use this, and turn faces off if you need to.
 
 ### Models and licences
 
@@ -908,8 +908,8 @@ fails, yardwatch runs on without recognition and tries again later.
 | File | For | Licence of the weights | Notes |
 |---|---|---|---|
 | `person-reidentification-retail-0265.onnx` (10 MB) | clothes and build | Apache-2.0 | Intel, [Open Model Zoo](https://github.com/openvinotoolkit/open_model_zoo). Intel doesn't say which pictures it was trained on |
-| `face_detection_yunet_2026may.onnx` (0.2 MB) | finding faces | MIT | [OpenCV Zoo](https://github.com/opencv/opencv_zoo). Only with `faces: true` |
-| `face_recognition_sface_2021dec.onnx` (39 MB) | comparing faces | Apache-2.0 | OpenCV Zoo. Only with `faces: true` |
+| `face_detection_yunet_2026may.onnx` (0.2 MB) | finding faces | MIT | [OpenCV Zoo](https://github.com/opencv/opencv_zoo). Not with `faces: false` |
+| `face_recognition_sface_2021dec.onnx` (39 MB) | comparing faces | Apache-2.0 | OpenCV Zoo. Not with `faces: false` |
 
 They run on [onnxruntime](https://onnxruntime.ai) (MIT) and OpenCV (Apache-2.0).
 
