@@ -5,6 +5,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime
@@ -114,6 +115,16 @@ def test_an_old_picture_after_a_stall_does_not_count_as_the_camera_being_back(st
     s = stream(FakeCapture([1, 1, (0.6, 99)]), FakeCapture([2] * 200), read_timeout_seconds=0.5)
     seen = read_for(s, 1.2)
     assert 2 in seen and 99 not in seen
+
+
+def test_a_slow_read_of_a_local_camera_is_not_a_stall(monkeypatch):
+    captures = [FakeCapture([1, (0.6, 2)] + [3] * 200)]
+    monkeypatch.setattr(source, "open_capture", lambda *a: captures.pop(0))
+    s = LiveSource(parse_source(0), CaptureConfig(read_timeout_seconds=0.5))
+    try:
+        assert 3 in read_for(s, 1.2)
+    finally:
+        s.close()
 
 
 def test_live_view_gives_the_newest_frame_after_a_pause(stream):
@@ -257,6 +268,51 @@ def test_recording_recovers_from_a_stalled_stream_and_a_lost_one(pull):
         s.end()
         s.start()
         assert wait_for(lambda: r.down_since is None and max(p.session for p in r.segments()) > before, 20)
+
+
+@pytest.fixture
+def fake_ffmpeg(tmp_path, monkeypatch):
+    """A recorder whose ffmpeg is `command`, or that can't be started while it is an error."""
+    real, made = subprocess.Popen, []
+
+    def make(command):
+        def popen(_cmd, *a, **k):
+            if isinstance(command[0], OSError):
+                raise command[0]
+            return real(command[0], *a, **k)
+
+        monkeypatch.setattr(recorder.subprocess, "Popen", popen)
+        made.append(SegmentRecorder(RecordingConfig(), tmp_path / ".buffer", mode="pull", url="rtsp://me:hunter2@pi/x"))
+        return made[-1]
+
+    yield make
+    for r in made:
+        for s in r._sessions:
+            s.proc.kill()
+        r.close()
+
+
+def test_recording_survives_a_full_disk(fake_ffmpeg, monkeypatch):
+    monkeypatch.setattr(recorder, "MAX_BACKOFF_SECONDS", 0.2)
+    command = [OSError(28, "No space left on device")]
+    r = fake_ffmpeg(command)
+    time.sleep(0.3)
+    assert r._thread.is_alive() and r.down_since is not None
+    command[0] = [sys.executable, "-c", "open('seg_000000.ts', 'w').write('x'); import time; time.sleep(30)"]
+    assert wait_for(lambda: r.down_since is None, 5)
+
+
+def test_ending_a_stalled_recording_does_not_hold_up_the_loop(fake_ffmpeg, monkeypatch):
+    monkeypatch.setattr(recorder, "START_SECONDS", 0.5)
+    r = fake_ffmpeg([[sys.executable, "-c",
+                      "import signal, time; signal.signal(signal.SIGINT, signal.SIG_IGN); time.sleep(30)"]])
+    worst, end = 0.0, time.monotonic() + 2.5
+    while time.monotonic() < end:
+        started = time.monotonic()
+        r.prune(0)  # what the detection loop calls every 2 s
+        worst = max(worst, time.monotonic() - started)
+        time.sleep(0.05)
+    assert worst < 0.5
 
 
 # -- telling the owner ---------------------------------------------------------------

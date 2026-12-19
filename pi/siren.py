@@ -50,6 +50,11 @@ PROBE_SECONDS = 30.0  # how often a speaker that failed is tried again
 ON_REPORT_SECONDS = 1.0
 CHUNK_SECONDS = 0.05
 STUCK_SECONDS = 2.0  # the speaker takes no sound for this long: it isn't working
+REMEMBERED_ALARMS = 100
+OVER = -1.0
+# Playback controls that let you hear an input. Turned up, they would send the
+# microphone of a USB sound card to its speaker, and keep doing so after the alarm.
+INPUT_CONTROL = re.compile(r"\bmic|capture|\binput|\baux\b|\bcd\b|sidetone|loopback|^line$|\bline in\b", re.IGNORECASE)
 
 
 def read_conf(path: Path) -> dict[str, str]:
@@ -122,9 +127,11 @@ def full_volume(speaker: str) -> None:
             caps = re.search(r"Capabilities:(.*)", block)
             if not name or not caps or not re.search(r"\b(pvolume|pswitch|volume|pvolume-joined|pswitch-joined)\b", caps[1]):
                 continue
-            args = ["100%"] if "volume" in caps[1] else []
+            if INPUT_CONTROL.search(name[1]):
+                continue
+            args = ["100%"] if re.search(r"\bp?volume\b", caps[1]) else []
             args += ["unmute"] if "pswitch" in caps[1] else []
-            subprocess.run(["amixer", "-q", "-c", card, "sset", f"'{name[1]}',{name[2]}", *args],
+            subprocess.run(["amixer", "-q", "-c", card, "sset", f"'{name[1]}',{name[2]}", "playback", *args],
                            capture_output=True, timeout=3)
     except (OSError, subprocess.SubprocessError) as e:
         log.warning("could not turn the speaker up: %s", e)
@@ -148,6 +155,9 @@ class Player:
         self._until = 0.0  # end of the last ON
         self._cap = 0.0  # end of the alarm, whatever is asked; 0 = none
         self._capped = False
+        # When each alarm has to end (0: no limit), or OVER. So a late or repeated ON
+        # can't bring an alarm back, and two senders can't reset each other's limit.
+        self._ends: dict[str, float] = {}
         self._cond = threading.Condition()
         self._proc: subprocess.Popen | None = None
         threading.Thread(target=self._run, name="player", daemon=True).start()
@@ -155,12 +165,18 @@ class Player:
     def on(self, tone: str, duration: float, volume: float, max_duration: float, id_: object) -> None:
         with self._cond:
             now = time.monotonic()
-            same = id_ == self.id and (id_ is not None or now < self._until or self._capped)
-            if not same:
-                self._cap = now + max_duration if max_duration else 0.0
-                self._capped = False
+            cap = now + max_duration if max_duration else 0.0
+            if id_ is not None:
+                if id_ not in self._ends:
+                    self._remember(id_, cap)
+                cap = self._ends[id_]
+                if cap and now >= cap:
+                    return  # this alarm was ended, or has had its time
+                self._cap, self._capped = cap, False
+            elif self.id is not None or not (now < self._until or self._capped):
+                self._cap, self._capped = cap, False
             if self._capped:
-                return  # this alarm has had its time
+                return
             self.id, self.tone, self._volume = id_, tone, volume
             self._until = now + min(duration, LONGEST_DURATION)
             self._cond.notify_all()
@@ -168,14 +184,22 @@ class Player:
     def off(self, id_: object = None) -> None:
         """With an id, only that alarm: yardwatch-check must not end a real one."""
         with self._cond:
-            if id_ is not None and id_ != self.id:
-                return
+            if id_ is not None:
+                self._remember(id_, OVER)
+                if id_ != self.id:
+                    return
             self._until = 0.0
             self._capped = False
             self.id = None
             if self._proc is not None:
                 self._proc.kill()  # at once, whatever is still in the speaker's buffer
             self._cond.notify_all()
+
+    def _remember(self, id_: str, end: float) -> None:
+        self._ends.pop(id_, None)
+        self._ends[id_] = end
+        while len(self._ends) > REMEMBERED_ALARMS:
+            del self._ends[next(iter(self._ends))]
 
     def _wanted(self) -> bool:
         with self._cond:
@@ -267,6 +291,8 @@ class Player:
                     if ahead <= 0:
                         with self._cond:
                             self._until = 0.0  # one chirp, not a row of them
+                            if self.id is not None:
+                                self._remember(self.id, OVER)
                     time.sleep(0.02)
                     continue
                 if ahead > 0.3:
@@ -295,7 +321,12 @@ class Player:
                     pass
             if proc.poll() is None:
                 proc.kill()
-            proc.wait()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:  # stuck in the sound driver
+                # Waiting on would leave `sounding` true, and yardwatch thinking that
+                # the next alarm is heard.
+                error = "the player is stuck: unplug the speaker and plug it in again"
             with self._cond:
                 self._proc = None
             for pipe in (proc.stdin, proc.stderr):
@@ -321,7 +352,7 @@ def parse_command(payload: bytes) -> dict | None:
 
     try:
         data = json.loads(payload)
-    except ValueError:
+    except (ValueError, RecursionError):
         data = payload.decode(errors="replace").strip()
     if isinstance(data, str):
         data = {"state": data}

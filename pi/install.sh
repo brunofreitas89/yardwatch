@@ -168,8 +168,8 @@ write_camera_service() {
   cat > "$UNITS/$CAMERA_SERVICE" <<EOF
 [Unit]
 Description=yardwatch camera (MediaMTX)
-Wants=network-online.target
-After=network-online.target
+Wants=network-online.target modprobe@videodev.service modprobe@snd.service
+After=network-online.target modprobe@videodev.service modprobe@snd.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -180,6 +180,7 @@ ExecStart=$APP/mediamtx $ETC/mediamtx.yml
 Restart=always
 RestartSec=3
 $(hardening)
+# Only devices whose driver is loaded when this starts count: hence modprobe@ above.
 DeviceAllow=char-video4linux rw
 DeviceAllow=char-alsa rw
 
@@ -210,8 +211,8 @@ EOF
   cat > "$UNITS/yardwatch-siren.service" <<EOF
 [Unit]
 Description=yardwatch siren
-Wants=yardwatch-siren-broker.service
-After=yardwatch-siren-broker.service sound.target
+Wants=yardwatch-siren-broker.service modprobe@snd.service
+After=yardwatch-siren-broker.service modprobe@snd.service sound.target
 StartLimitIntervalSec=0
 
 [Service]
@@ -346,7 +347,7 @@ remove_siren() {
 }
 
 do_install() {
-  local camera='' mic='' speaker='' size='' fps='' sound='' fresh=0 settings key value port had_broker=1
+  local camera='' mic='' speaker='' size='' fps='' sound='' fresh=0 settings key value port since had_broker=1
   local conf=$ETC/camera.conf siren=$ETC/siren.conf opts=$ETC/options
   while (($#)); do
     case $1 in
@@ -384,6 +385,10 @@ do_install() {
 
   step "Webcam"
   # Let go of the webcam, so that it can be looked at.
+  if systemctl is-active --quiet "$CAMERA_SERVICE"; then
+    # Whatever goes wrong from here on, don't leave the camera off.
+    trap 'systemctl start "$CAMERA_SERVICE" || true' EXIT
+  fi
   systemctl stop --quiet "$CAMERA_SERVICE" 2>/dev/null || true
   camera=$(get "$opts" CAMERA); mic=$(get "$opts" MIC); size=$(get "$opts" SIZE); fps=$(get "$opts" FPS)
   if settings=$(python3 "$HERE/camera.py" detect --camera "$camera" --mic "${mic:-auto}" \
@@ -462,19 +467,21 @@ EOF
   fi
 
   step "Starting"
+  since=$(date '+%F %T')
   restart "$CAMERA_SERVICE"
+  trap - EXIT
   if [[ -n $speaker ]]; then restart "${SIREN_SERVICES[@]}"; fi
-  check_stream
+  check_stream "$since"
   show
 }
 
-check_stream() {
+check_stream() { # since when
   local i
   say "Waiting for the picture..."
   for i in $(seq 1 15); do
     sleep 2
     if systemctl is-active --quiet "$CAMERA_SERVICE" \
-        && journalctl -u "$CAMERA_SERVICE" --since "-60s" -o cat 2>/dev/null | grep -q "is publishing to path 'cam'"; then
+        && journalctl -u "$CAMERA_SERVICE" --since "$1" -o cat 2>/dev/null | grep -q "is publishing to path 'cam'"; then
       say "The camera is being shared."
       return 0
     fi

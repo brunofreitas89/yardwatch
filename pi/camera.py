@@ -30,6 +30,7 @@ CONF = Path("/etc/yardwatch-camera/camera.conf")
 STALL_SECONDS = 10.0
 START_SECONDS = 20.0
 MIC_CHECK_SECONDS = 10.0
+MIC_RETRY_SECONDS = 1800.0  # a microphone that is there but does not work
 # Clips start on a keyframe and are cut on them, so they can't be far apart.
 MAX_KEYFRAME_GAP_SECONDS = 2.0
 
@@ -82,7 +83,9 @@ def ffmpeg_command(conf: dict[str, str], with_mic: bool) -> list[str]:
 
 
 def publish(conf: dict[str, str], command=ffmpeg_command) -> int:
-    """Run ffmpeg until it ends or the webcam stalls. MediaMTX starts us again after 5 s."""
+    """Run ffmpeg until it ends or the webcam stalls. MediaMTX starts us again after 5 s.
+    If no picture comes while the microphone is in use, try without it: a microphone
+    that is busy or broken must not cost the picture."""
     if not Path(conf["CAMERA"]).exists():
         print(f"webcam not connected: {conf['CAMERA']}", file=sys.stderr)
         return 1
@@ -90,9 +93,22 @@ def publish(conf: dict[str, str], command=ffmpeg_command) -> int:
     with_mic = mic_present(mic)
     if mic and not with_mic:
         print(f"microphone not connected: {mic}; sharing without sound", file=sys.stderr)
+    code, pictures, stopped = _run(conf, command, mic, with_mic)
+    if with_mic and not pictures and not stopped and Path(conf["CAMERA"]).exists():
+        print(f"no picture with the microphone {mic}; trying without sound", file=sys.stderr)
+        code, _, _ = _run(conf, command, mic, False, broken_mic=True)
+    return code
+
+
+def _run(conf: dict[str, str], command, mic: str, with_mic: bool, broken_mic: bool = False) -> tuple[int, bool, bool]:
+    """(exit code, whether there were any pictures, whether we were told to stop)"""
+    stopped = False
+    present = with_mic or broken_mic
     proc = subprocess.Popen(command(conf, with_mic), stdout=subprocess.PIPE, text=True)
 
     def stop(*_args) -> None:
+        nonlocal stopped
+        stopped = True
         proc.terminate()
 
     for s in (signal.SIGTERM, signal.SIGINT):
@@ -106,8 +122,10 @@ def publish(conf: dict[str, str], command=ffmpeg_command) -> int:
             if key == "frame" and value.strip().isdigit() and int(value) != moved[0]:
                 moved[:] = [int(value), time.monotonic(), True]
 
-    threading.Thread(target=follow, daemon=True).start()
+    follower = threading.Thread(target=follow, daemon=True)
+    follower.start()
     next_mic_check = time.monotonic() + MIC_CHECK_SECONDS
+    retry_mic = time.monotonic() + MIC_RETRY_SECONDS
     while proc.poll() is None:
         time.sleep(0.2)
         now = time.monotonic()
@@ -116,8 +134,12 @@ def publish(conf: dict[str, str], command=ffmpeg_command) -> int:
             reason = "the webcam stopped sending pictures"
         elif mic and now >= next_mic_check:
             next_mic_check = now + MIC_CHECK_SECONDS
-            if mic_present(mic) != with_mic:
+            now_present = mic_present(mic)
+            if now_present != present and (with_mic or now_present):
                 reason = f"the microphone was {'unplugged' if with_mic else 'plugged in'}"
+            elif broken_mic and now_present and now >= retry_mic:
+                reason = "trying the microphone again"
+            present = now_present
         if reason:
             print(f"{reason}; starting again", file=sys.stderr)
             proc.terminate()
@@ -126,8 +148,9 @@ def publish(conf: dict[str, str], command=ffmpeg_command) -> int:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
-            return 1
-    return proc.returncode
+            return 1, moved[2], stopped
+    follower.join(timeout=2)  # the last it said
+    return proc.returncode, moved[2], stopped
 
 
 # -- detect ------------------------------------------------------------------------

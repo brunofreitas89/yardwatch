@@ -242,7 +242,7 @@ class LiveSource(FrameSource):
             while not self._closing.is_set():
                 asked = time.monotonic()
                 ok, img = cap.read()
-                if ok and time.monotonic() - asked > 0.8 * self.cfg.read_timeout_seconds:
+                if ok and self.spec.kind == "stream" and time.monotonic() - asked > 0.8 * self.cfg.read_timeout_seconds:
                     # Nothing came until the time-out, and then ffmpeg hands over a
                     # picture it still had. That one is old: it must not pass for now.
                     log.warning("source=%s stalled; reconnecting", self.spec.describe())

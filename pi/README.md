@@ -32,6 +32,7 @@ picture takes about 4 Mbit/s.
 Then, on the Pi, with the webcam and the speaker plugged in:
 
 ```bash
+sudo apt update && sudo apt install -y git          # the Lite version comes without it
 git clone <this repository's address> yardwatch     # or copy the folder over
 cd yardwatch/pi
 sudo ./install.sh
@@ -65,6 +66,8 @@ reservation" or "static lease"). Otherwise the Mac loses it one day.
        password: "ANOTHER PASSWORD"
        volume: 1.0          # 0 to 1
    ```
+
+   The file now has passwords in it, so keep it to yourself: `chmod 600 config.yaml`.
 
 2. `uv run yardwatch-check`. It tests the connection to the camera and the siren, and
    records a clip with sound. macOS may ask whether your terminal app may use the

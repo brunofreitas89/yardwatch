@@ -127,6 +127,25 @@ def test_publish_starts_again_when_the_microphone_comes_back(tmp_path, monkeypat
     assert code == 1 and "without sound" in err and "plugged in" in err
 
 
+def test_publish_goes_on_without_a_microphone_that_does_not_work(tmp_path, monkeypatch, capfd):
+    monkeypatch.setattr(camera, "mic_present", lambda mic: True)
+    monkeypatch.setattr(camera, "MIC_CHECK_SECONDS", 0.2)
+    monkeypatch.setattr(camera, "MIC_RETRY_SECONDS", 1.0)
+    monkeypatch.setattr(camera.signal, "signal", lambda *_: None)
+    (tmp_path / "cam").touch()
+    tried = []
+
+    def command(_conf, with_mic):
+        tried.append(with_mic)
+        going = "import time\ni=0\nwhile True: i+=1; print(f'frame={i}', flush=True); time.sleep(.05)"
+        return [sys.executable, "-uc", "raise SystemExit('Device or resource busy')" if with_mic else going]
+
+    started = time.monotonic()
+    assert camera.publish({"CAMERA": str(tmp_path / "cam"), "MIC": "plughw:CARD=C920", "URL": "x"}, command) == 1
+    assert tried == [True, False] and time.monotonic() - started > 1.0  # then MediaMTX starts it afresh
+    assert "trying the microphone again" in capfd.readouterr().err
+
+
 def test_publish_without_webcam(tmp_path, capsys):
     assert camera.publish({"CAMERA": str(tmp_path / "gone"), "URL": "x"}) == 1
     assert "not connected" in capsys.readouterr().err
@@ -209,6 +228,60 @@ def test_longest_duration_holds_however_often_it_is_renewed(player):
     assert wait_for(lambda: p.sounding)
 
 
+def test_a_late_or_repeated_on_cannot_bring_an_alarm_back(player):
+    p = player()
+    p.on("siren", 5, 1, 60, "a")
+    assert wait_for(lambda: p.sounding)
+    p.off("a")
+    p.on("siren", 5, 1, 60, "a")
+    p.off("b")  # the OFF overtook its ON
+    p.on("siren", 5, 1, 60, "b")
+    time.sleep(0.5)
+    assert not p.sounding
+    p.on("siren", 5, 1, 60, "c")
+    assert wait_for(lambda: p.sounding)
+
+
+def test_two_senders_cannot_reset_each_others_limit(player):
+    p = player()
+    started = time.monotonic()
+    while time.monotonic() - started < 1.8:
+        for id_ in "ab":
+            p.on("siren", 5, 1, 1.0, id_)
+            time.sleep(0.1)
+    assert not p.sounding
+
+
+def test_a_player_that_cannot_be_killed_is_not_taken_for_sound(player, monkeypatch):
+    p = player()
+    p.on("siren", 0.5, 1, 60, "a")
+    assert wait_for(lambda: p._proc is not None)
+    proc, wait = p._proc, p._proc.wait
+
+    def stuck(timeout=None):
+        time.sleep(30 if timeout is None else timeout)
+        raise subprocess.TimeoutExpired("aplay", timeout)
+
+    monkeypatch.setattr(proc, "wait", stuck)
+    assert wait_for(lambda: not p.sounding and "stuck" in p.problem, 3)
+    p.on("siren", 5, 1, 60, "b")  # and the next alarm is tried all the same
+    assert wait_for(lambda: p.sounding and p._proc is not proc)
+    wait()
+
+
+def test_turns_up_the_speaker_but_not_its_microphone(monkeypatch):
+    mixer = ("Simple mixer control 'Speaker',0\n  Capabilities: pvolume pswitch pswitch-joined\n"
+             "Simple mixer control 'Line Out',0\n  Capabilities: volume\n"
+             "Simple mixer control 'Mic',0\n  Capabilities: pvolume cvolume pswitch cswitch\n"
+             "Simple mixer control 'Auto Gain Control',0\n  Capabilities: cswitch\n")
+    calls = []
+    monkeypatch.setattr(siren.subprocess, "run",
+                        lambda cmd, **k: calls.append(cmd) or SimpleNamespace(stdout=mixer))
+    siren.full_volume("sysdefault:CARD=Device")
+    assert [c[5:] for c in calls[1:]] == [
+        ["'Speaker',0", "playback", "100%", "unmute"], ["'Line Out',0", "playback", "100%"]]
+
+
 def test_player_reports_a_speaker_that_does_not_work(player):
     broken = [sys.executable, "-c", "import sys; sys.exit('aplay: no such device')"]
     p = player(broken)
@@ -276,3 +349,6 @@ def test_installer_is_valid_and_turns_on_only_what_is_needed():
     for protocol in ("rtmp", "hls", "webrtc", "srt", "moq", "api", "metrics", "pprof", "playback"):
         assert f"\n{protocol}: false\n" in script
     assert "allow_anonymous false" in script and script.count("User=$") == 3
+    # systemd drops a DeviceAllow= whose driver isn't loaded yet when the service starts.
+    for driver in ("videodev", "snd"):
+        assert script.count(f"modprobe@{driver}.service") == {"videodev": 2, "snd": 4}[driver]

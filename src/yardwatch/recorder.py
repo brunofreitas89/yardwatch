@@ -342,7 +342,7 @@ class SegmentRecorder(_Recorder):
                 ", with audio" if audio and self.mode == "pipe" else "")
         return session
 
-    def _end_session(self, s: _Session) -> None:
+    def _stop_ffmpeg(self, s: _Session) -> None:
         if s.proc.stdin:
             try:
                 s.proc.stdin.close()
@@ -357,6 +357,9 @@ class SegmentRecorder(_Recorder):
         except subprocess.TimeoutExpired:
             s.proc.kill()
             s.proc.wait()
+
+    def _end_session(self, s: _Session) -> None:
+        self._stop_ffmpeg(s)
         if s.lines_reader is not None:
             s.lines_reader.join(timeout=2)
         self._read_segment_list(s)
@@ -424,10 +427,18 @@ class SegmentRecorder(_Recorder):
     def _pull_loop(self) -> None:
         backoff = 1.0
         while not self._closing.is_set():
-            with self._lock:
-                s = self._start_session(None)
-            if self._watch_pull(s):
-                backoff = 1.0
+            try:
+                with self._lock:
+                    s = self._start_session(None)
+                if self._watch_pull(s):
+                    backoff = 1.0
+            except Exception as e:  # e.g. the disk is full: must live on to record again later
+                self._failures += 1
+                self._down_since = self._down_since or time.monotonic()
+                log.log(repeated(self._failures), "recording failed: %s; trying again", redact_text(str(e)))
+                if self._current is not None:
+                    self._current.proc.kill()
+                    self._current = None
             if self._closing.wait(backoff):
                 break
             backoff = min(backoff * 2, MAX_BACKOFF_SECONDS)
@@ -460,6 +471,8 @@ class SegmentRecorder(_Recorder):
                 continue
             log.error("recording: %s; connecting again", problem)
             self._down_since = self._down_since or progress or s.started
+            # Can take seconds, so before taking the lock: the detection loop needs it.
+            self._stop_ffmpeg(s)
             with self._lock:
                 self._end_session(s)
             break
