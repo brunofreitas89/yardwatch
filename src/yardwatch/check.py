@@ -9,6 +9,8 @@ PASS / WARN / FAIL for each:
     4 ffmpeg                8 disk, folders, Mac sleep
     9 armed or disarmed
 
+With a remote siren (alarm.play_on), its connection is checked too.
+
 --permissions runs only the camera and microphone steps. Their first use makes
 macOS ask for Camera and Microphone access for your terminal app, so you can
 grant both before the real run.
@@ -383,6 +385,24 @@ def _keyframe_gap(clip: Path) -> float:
     return max((b - a for a, b in zip(keys, [*keys[1:], times[-1]])), default=0.0) if times else 0.0
 
 
+def check_remote_siren(cfg: AppConfig) -> Result:
+    from .remote_siren import RemoteSiren
+
+    remote = cfg.alarm.remote
+    siren = RemoteSiren(remote, 1.0)
+    try:
+        problem = siren.wait_ready(8)
+    finally:
+        siren.close()
+    if not problem:
+        return Result(PASS, f"the siren on {remote.host} is ready")
+    then = "Until it's back, this Mac sounds instead" if cfg.alarm.play_on == "remote" else "Only this Mac will sound"
+    return Result(FAIL, f"the remote siren is down: {problem}",
+                  f"{then}. Is it switched on, on this network, and is its address in alarm.remote.host right?\n"
+                  "On a Mac, also check System Settings > Privacy & Security > Local Network for your terminal app.\n"
+                  "On the Raspberry Pi: sudo ./install.sh status")
+
+
 def check_alarm(cfg: AppConfig, mode: str) -> Result:
     from .alarm import AfplayAlarm, AlarmEvent, CompositeAlarm
 
@@ -398,24 +418,40 @@ def check_alarm(cfg: AppConfig, mode: str) -> Result:
     if mode == "skip":
         return Result(SKIP, f"not played; sound file is {sound.name}")
     loud = mode == "loud"
-    alarm = AfplayAlarm(
-        sound, duration_seconds=2.0,
-        volume=cfg.alarm.volume if loud else min(cfg.alarm.volume, 1.0) * 0.1,
-        force_system_volume=cfg.alarm.force_system_volume if loud else False,
-    )
+    local, remote = cfg.alarm.play_on != "remote", cfg.alarm.play_on != "local"
+    alarm = CompositeAlarm([])
+    if local:
+        alarm.alarms.append(AfplayAlarm(
+            sound, duration_seconds=2.0,
+            volume=cfg.alarm.volume if loud else min(cfg.alarm.volume, 1.0) * 0.1,
+            force_system_volume=cfg.alarm.force_system_volume if loud else False,
+        ))
+    if remote:
+        from .remote_siren import RemoteSiren
+
+        siren = RemoteSiren(cfg.alarm.remote, 2.0, 5.0, volume=cfg.alarm.remote.volume * (1 if loud else 0.1))
+        alarm.alarms.append(siren)
+        siren.wait_ready(8)
     alarm.trigger(AlarmEvent(datetime.now(), 0, None))
     time.sleep(2.3)
+    confirmed = not remote or siren.confirmed
     alarm.close()
-    level = "at alarm volume" + (" (Mac volume raised to 100%)" if loud and cfg.alarm.force_system_volume else "") \
-        if loud else "quietly"
+    level = "at alarm volume" + (" (Mac volume raised to 100%)" if loud and local and cfg.alarm.force_system_volume
+                                 else "") if loud else "quietly"
+    if remote:
+        level += f" on {cfg.alarm.remote.host}" + (" and this Mac" if local else "")
+    played = sound.name if local else "the siren"
+    if not confirmed:
+        return Result(FAIL, f"the siren on {cfg.alarm.remote.host} didn't play", "See the Remote siren step")
     heard = _ask("Did you hear it? [Y/n]", "yn", "y")
     if heard == "n":
-        return Result(FAIL, f"played {sound.name} {level}, but you didn't hear it",
-                      "Check the Mac's output device (Sound settings), and alarm.volume in config.yaml")
+        return Result(FAIL, f"played {played} {level}, but you didn't hear it",
+                      "Check the Mac's output device (Sound settings), and alarm.volume in config.yaml" if not remote
+                      else "On the Raspberry Pi, try: sudo ./install.sh test-speaker 0.3")
     if not loud:
-        return Result(PASS, f"played {sound.name} {level}",
+        return Result(PASS, f"played {played} {level}",
                       "Run `uv run yardwatch-check --alarm loud` once to hear the real volume")
-    return Result(PASS, f"played {sound.name} {level}")
+    return Result(PASS, f"played {played} {level}")
 
 
 def check_readiness(cfg: AppConfig) -> Result:
@@ -498,13 +534,16 @@ def run_checks(config_path: Path, cfg: AppConfig, permissions_only: bool, alarm_
         print("Next: `uv run yardwatch-check` for the full test.")
         return code
 
-    report = Report(9)
+    remote = cfg.alarm.play_on != "local"
+    report = Report(10 if remote else 9)
     guarded(report, "Config and areas", lambda: check_config(config_path, cfg))
     guarded(report, "Camera", check_camera, spec, cfg)
     guarded(report, "Microphone", check_microphone, spec, cfg)
     guarded(report, "ffmpeg", check_ffmpeg)
     guarded(report, "Person detection", check_detection, cfg)
     guarded(report, "Recording", check_recording, spec, cfg, cfg.recording.folder / "tests")
+    if remote:
+        guarded(report, "Remote siren", check_remote_siren, cfg)
     guarded(report, "Alarm sound", check_alarm, cfg, alarm_mode)
     guarded(report, "Disk, folders, sleep", check_readiness, cfg)
     guarded(report, "Armed", check_armed, cfg)

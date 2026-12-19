@@ -202,7 +202,8 @@ The full check tests each part once, the way a real run uses it, and prints
 | ffmpeg | installed, with the Mac's hardware encoder |
 | Person detection | the model finds the people in a sample photo; speed on MPS |
 | Recording | a 5s clip with video and sound, saved in `recordings/tests/` for you to watch |
-| Alarm sound | plays the siren for 2s, quietly or at real volume (it asks), and asks if you heard it |
+| Remote siren | only if `alarm.play_on` is `remote` or `both`: the other computer answers, accepts the password, and has a working speaker |
+| Alarm sound | plays the siren for 2s, quietly or at real volume (it asks), and asks if you heard it. On the Mac, the other computer or both, as `alarm.play_on` says |
 | Disk, folders, sleep | free space, writable folders, whether the Mac will sleep or is on battery |
 | Armed | whether the siren is armed, and why; the next scheduled change |
 
@@ -373,6 +374,19 @@ recorded. The coloured lines are the last 10 seconds of each person's path
 By default (`alarm.force_system_volume: true`), the Mac's output volume is set to
 100% and unmuted while the alarm plays, then put back. Without that, a muted Mac
 would sound a silent alarm. `alarm.volume` is passed to `afplay -v`.
+
+### Where the siren sounds
+
+`alarm.play_on` is `local` (this Mac, the default), `remote` (the computer in
+`alarm.remote`, such as the Raspberry Pi the camera is on) or `both`.
+[pi/README.md](pi/README.md) explains how to set one up. With `remote`:
+
+- If the other computer doesn't confirm that it's playing, this Mac sounds instead.
+  That's in the log, the activity log and the report.
+- If yardwatch or the network stops in the middle of an alarm, the other computer goes
+  quiet within 5 seconds.
+- Its volume is `alarm.remote.volume`.
+- Walk tests chirp there, and `--mute` silences both.
 
 ## 4. Test on a video file
 
@@ -1061,6 +1075,7 @@ src/yardwatch/
   arming.py                 armed/disarmed state and command (yardwatch-alarm)
   schedule.py               weekly arming schedule, next change
   alarm.py                  Alarm interface, AfplayAlarm, CompositeAlarm, LogAlarm
+  remote_siren.py           the siren on another computer, over MQTT
   annotate.py               preview / snapshot drawing
   logging_setup.py          console + rotating key=value file log
 scripts/make_alarm_sound.py siren generator

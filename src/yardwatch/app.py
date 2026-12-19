@@ -30,25 +30,34 @@ WINDOW = "yardwatch"
 NO_FRAME_TICK_SECONDS = 0.25
 
 
-def build_alarm(cfg: AppConfig, mute: bool, walk_test: bool = False) -> Alarm:
-    sinks: list[Alarm] = [LogAlarm()]
+def build_alarm(cfg: AppConfig, mute: bool, walk_test: bool = False) -> CompositeAlarm:
+    if mute:
+        return CompositeAlarm([LogAlarm()])
     if walk_test:
-        if not mute:
-            sinks.append(ChirpAlarm())
-    elif not mute:
+        local: Alarm = ChirpAlarm()
+    else:
         if not cfg.alarm.sound_file.exists():
             raise FileNotFoundError(
                 f"Alarm sound not found: {cfg.alarm.sound_file}\n"
                 "Put your WAV/MP3 there (see sounds/README.md), or run with --mute to test."
             )
-        sinks.append(
-            AfplayAlarm(
-                cfg.alarm.sound_file,
-                cfg.alarm.duration_seconds,
-                volume=cfg.alarm.volume,
-                force_system_volume=cfg.alarm.force_system_volume,
-            )
+        local = AfplayAlarm(
+            cfg.alarm.sound_file,
+            cfg.alarm.duration_seconds,
+            volume=cfg.alarm.volume,
+            force_system_volume=cfg.alarm.force_system_volume,
         )
+    sinks: list[Alarm] = [LogAlarm()]
+    if cfg.alarm.play_on != "remote":
+        sinks.append(local)
+    if cfg.alarm.play_on != "local":
+        from .remote_siren import CHIRP, SIREN, RemoteSiren
+
+        sinks.append(RemoteSiren(
+            cfg.alarm.remote, cfg.alarm.duration_seconds, cfg.alarm.max_duration_seconds,
+            fallback=local if cfg.alarm.play_on == "remote" else None,
+            tone=CHIRP if walk_test else SIREN,
+        ))
     # Future sinks (Telegram, relay siren, ...) get appended here.
     return CompositeAlarm(sinks)
 
@@ -151,6 +160,9 @@ def run(
     clock = time.monotonic if source.is_live else (lambda: video_clock[0])
     wall = WallClock(live=source.is_live, start=video_start)
     events = EventLog(cfg.events.folder, extra={"test": True} if walk_test else None, keep=walk_test)
+    for sink in getattr(alarm, "alarms", []):
+        if hasattr(sink, "on_fallback"):
+            sink.on_fallback = lambda why: events.emit("siren_fallback", wall(clock()), reason=why)
     clips = ClipManager(recorder, cfg.recording, wall, events, clips_folder)
     visits = VisitTracker(
         events, wall,

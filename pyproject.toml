@@ -13,6 +13,7 @@ dependencies = [
     "ruamel.yaml==0.19.1",
     "lap==0.5.14",
     "onnxruntime==1.32.0",
+    "paho-mqtt==2.1.0",
 ]
 
 [dependency-groups]

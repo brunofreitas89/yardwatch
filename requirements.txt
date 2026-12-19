@@ -126,6 +126,8 @@ packaging==26.4
     # via
     #   matplotlib
     #   onnxruntime
+paho-mqtt==2.1.0
+    # via yardwatch
 pillow==13.0.0
     # via
     #   matplotlib

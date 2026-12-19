@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedSeq
 from ruamel.yaml.error import MarkedYAMLError
@@ -130,7 +130,20 @@ class TriggerConfig(_Strict):
     cooldown_seconds: float = Field(60.0, ge=0)
 
 
+class RemoteSirenConfig(_Strict):
+    # The computer with the speaker, as printed by pi/install.sh.
+    host: str = ""
+    port: int = Field(1883, ge=1, le=65535)
+    username: str = "yardwatch"
+    password: SecretStr = SecretStr("")
+    # 0 (silent) to 1 (as loud as its speaker goes).
+    volume: float = Field(1.0, ge=0.0, le=1.0)
+
+
 class AlarmConfig(_Strict):
+    # Where the siren sounds: this Mac, the computer in `remote`, or both.
+    play_on: Literal["local", "remote", "both"] = "local"
+    remote: RemoteSirenConfig = RemoteSirenConfig()
     sound_file: Path = Path("sounds/alarm.wav")
     # Keep sounding until the zone has been clear for this long.
     duration_seconds: float = Field(30.0, gt=0)
@@ -145,6 +158,9 @@ class AlarmConfig(_Strict):
     def _check_cap(self) -> "AlarmConfig":
         if self.max_duration_seconds and self.max_duration_seconds < self.duration_seconds:
             raise ValueError("alarm.max_duration_seconds must be 0 or >= alarm.duration_seconds")
+        if self.play_on != "local" and not (self.remote.host and self.remote.password.get_secret_value()):
+            raise ValueError(f"alarm.play_on: {self.play_on} needs alarm.remote.host and alarm.remote.password "
+                             "(pi/install.sh prints them)")
         return self
 
 

@@ -69,6 +69,17 @@ alarm:
   # Raise the Mac's output volume to 100% (and unmute) while the alarm plays,
   # then restore it.
   force_system_volume: true
+  # Where the siren sounds: local (this Mac) | remote (below) | both. With remote,
+  # this Mac still sounds if the other computer doesn't answer.
+  play_on: local
+  # The computer with the speaker, e.g. the Raspberry Pi the camera is on. Its
+  # installer (pi/install.sh) prints these.
+  remote:
+    host: ""
+    port: 1883
+    username: yardwatch
+    password: ""
+    volume: 1.0           # 0 to 1. Walk tests chirp at this volume too
 
 snapshots:
   folder: snapshots
