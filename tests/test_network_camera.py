@@ -302,6 +302,16 @@ def test_recording_survives_a_full_disk(fake_ffmpeg, monkeypatch):
     assert wait_for(lambda: r.down_since is None, 5)
 
 
+@pytest.mark.parametrize("current, sessions", [(980058, 2), (3400000, 1)])
+def test_connects_again_when_the_streams_clock_jumps_back(fake_ffmpeg, current, sessions):
+    line = (f"[vost#0:0/copy @ 0x1] Non-monotonic DTS; previous: 3410381, current: {current}; changing to 3410382. "
+            "This may result in incorrect timestamps in the output file.")
+    r = fake_ffmpeg([[sys.executable, "-c", "import sys, time; open('seg_000000.ts', 'w').write('x');"
+                      f"print({line!r}, file=sys.stderr, flush=True); time.sleep(30)"]])
+    time.sleep(2.2)
+    assert r._session_counter == sessions
+
+
 def test_ending_a_stalled_recording_does_not_hold_up_the_loop(fake_ffmpeg, monkeypatch):
     monkeypatch.setattr(recorder, "START_SECONDS", 0.5)
     r = fake_ffmpeg([[sys.executable, "-c",

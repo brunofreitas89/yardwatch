@@ -26,6 +26,7 @@ from __future__ import annotations
 import functools
 import logging
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -53,6 +54,12 @@ STALL_SECONDS = 10.0
 START_SECONDS = 20.0
 NO_SEGMENT_SECONDS = 60.0
 MAX_BACKOFF_SECONDS = 5.0
+# A stream's clock can jump back, e.g. after its server has hung for a while. ffmpeg
+# then squeezes all pictures into one moment until the old time is reached again, and
+# closes no piece. Smaller jumps are over before connecting again would help.
+CLOCK_JUMP_SECONDS = 5.0
+CLOCK_JUMP = re.compile(r"Non-monoton\w+ DTS.*?previous: (-?\d+), current: (-?\d+)")
+MPEGTS_TICKS = 90000
 # Lines of the segment list looked at to find the stream's delay. The smallest
 # delay is the true one; a busy moment only ever adds to it.
 TIMING_WINDOW = 8
@@ -107,6 +114,7 @@ class _Session:
     csv_offset: int = 0
     segments: list[Segment] = field(default_factory=list)
     stderr_tail: deque = field(default_factory=lambda: deque(maxlen=20))
+    clock_jump: threading.Event = field(default_factory=threading.Event)
     # Network streams only: (name, start, end, our clock when the line arrived)
     lines: queue.SimpleQueue = field(default_factory=queue.SimpleQueue)
     lines_reader: threading.Thread | None = None
@@ -334,7 +342,7 @@ class SegmentRecorder(_Recorder):
         if self.mode == "pull":
             session.lines_reader = threading.Thread(target=_stamp_lines, args=(proc, session.lines), daemon=True)
             session.lines_reader.start()
-        threading.Thread(target=_drain, args=(proc, session.stderr_tail), daemon=True).start()
+        threading.Thread(target=_drain, args=(proc, session.stderr_tail, session.clock_jump), daemon=True).start()
         self._sessions.append(session)
         self._current = session
         log.log(logging.INFO if self._failures < 3 else logging.DEBUG,
@@ -463,7 +471,9 @@ class SegmentRecorder(_Recorder):
                 written, progress, self._down_since = on_disk, now, None
                 self._failures = 0
             quiet = now - (progress or s.started)
-            if quiet > (STALL_SECONDS if progress else START_SECONDS):
+            if s.clock_jump.is_set():
+                problem = "the stream's clock jumped back"
+            elif quiet > (STALL_SECONDS if progress else START_SECONDS):
                 problem = f"no data from the stream for {quiet:.0f}s"
             elif now - closed_at > max(NO_SEGMENT_SECONDS, 3 * self.cfg.segment_seconds):
                 problem = f"sound but no picture from the stream for {now - closed_at:.0f}s"
@@ -542,11 +552,13 @@ class SegmentRecorder(_Recorder):
         return ok
 
 
-def _drain(proc: subprocess.Popen, tail: deque) -> None:
+def _drain(proc: subprocess.Popen, tail: deque, clock_jump: threading.Event) -> None:
     for raw in proc.stderr:
         line = raw.decode(errors="replace").strip()
         if line:
             tail.append(redact_text(line))  # ffmpeg quotes the URL, password included
+            if (m := CLOCK_JUMP.search(line)) and int(m[1]) - int(m[2]) > CLOCK_JUMP_SECONDS * MPEGTS_TICKS:
+                clock_jump.set()
 
 
 def _stamp_lines(proc: subprocess.Popen, lines: queue.SimpleQueue) -> None:
