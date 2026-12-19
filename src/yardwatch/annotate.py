@@ -92,6 +92,16 @@ def draw_arm_state(scene: np.ndarray, arm: ArmState) -> None:
     cv2.putText(scene, text, (8, top + th + 8), cv2.FONT_HERSHEY_SIMPLEX, 0.8, ink, 2, cv2.LINE_AA)
 
 
+def draw_problems(scene: np.ndarray, problems: list[str]) -> None:
+    """What isn't working right now, in red under the arm state. Drawn in place."""
+    top = 72
+    for text in problems:
+        (tw, th), base = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.8, 2)
+        cv2.rectangle(scene, (0, top), (tw + 16, top + th + base + 12), (0, 0, 220), -1)
+        cv2.putText(scene, text, (8, top + th + 8), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2, cv2.LINE_AA)
+        top += th + base + 18
+
+
 def save_snapshot(image: np.ndarray, folder: Path, quality: int = 90) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     name = datetime.now().strftime("%Y%m%d-%H%M%S-%f")[:-3] + ".jpg"

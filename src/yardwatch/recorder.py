@@ -13,7 +13,12 @@ footage sits on disk while nobody is around.
   * Video files: the clip is cut straight from the source file.
 
 Segment start/end times come from ffmpeg's own segment list (CSV), not from
-file names, so clips line up with detection timestamps.
+file names. Our own camera frames start the list at a known moment. A network
+stream doesn't: connecting takes time, the stream has its own delay, and the
+camera's clock runs a little faster or slower than ours, which adds up to
+seconds a day. So there ffmpeg prints the list, and the moment each line arrives
+says when that piece ended on our clock. The same stream reaches the detector at
+the same time, so clips line up with the detection timestamps either way.
 """
 
 from __future__ import annotations
@@ -27,7 +32,7 @@ import subprocess
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -35,11 +40,23 @@ import numpy as np
 
 from .config import RecordingConfig
 from .events import EventLog, WallClock, iso
+from .source import redact_text, repeated
 
 log = logging.getLogger(__name__)
 
 NO_FRAME_SESSION_END_SECONDS = 3.0
 EARLY_EXIT_SECONDS = 5.0
+# Network streams: give up on a connection that writes nothing for this long
+# (ffmpeg itself would wait for ever), or that keeps writing but closes no piece
+# (sound without a picture).
+STALL_SECONDS = 10.0
+START_SECONDS = 20.0
+NO_SEGMENT_SECONDS = 60.0
+MAX_BACKOFF_SECONDS = 5.0
+# Lines of the segment list looked at to find the stream's delay. The smallest
+# delay is the true one; a busy moment only ever adds to it.
+TIMING_WINDOW = 8
+FIRST_PIECE = "seg_000000.ts"
 
 
 @functools.cache
@@ -90,6 +107,11 @@ class _Session:
     csv_offset: int = 0
     segments: list[Segment] = field(default_factory=list)
     stderr_tail: deque = field(default_factory=lambda: deque(maxlen=20))
+    # Network streams only: (name, start, end, our clock when the line arrived)
+    lines: queue.SimpleQueue = field(default_factory=queue.SimpleQueue)
+    lines_reader: threading.Thread | None = None
+    lines_seen: int = 0
+    recent: deque = field(default_factory=lambda: deque(maxlen=TIMING_WINDOW))
 
 
 class _Recorder:
@@ -112,6 +134,15 @@ class _Recorder:
     @property
     def closed(self) -> bool:
         return True
+
+    @property
+    def down_since(self) -> float | None:
+        """Since when nothing is being recorded although it should be, or None."""
+        return None
+
+    def span(self, path: Path) -> tuple[float, float] | None:
+        """What a clip just written really covers, if that is known."""
+        return None
 
 
 class NullRecorder(_Recorder):
@@ -170,6 +201,9 @@ class SegmentRecorder(_Recorder):
         self._sessions: list[_Session] = []
         self._current: _Session | None = None
         self._session_counter = 0
+        self._failures = 0  # in a row
+        self._down_since: float | None = time.monotonic() if mode == "pull" else None
+        self._spans: dict[Path, tuple[float, float]] = {}
         target = self._pipe_loop if mode == "pipe" else self._pull_loop
         self._thread = threading.Thread(target=target, name=f"recorder-{mode}", daemon=True)
         self._thread.start()
@@ -196,6 +230,13 @@ class SegmentRecorder(_Recorder):
     def closed(self) -> bool:
         return self._closing.is_set() and not self._thread.is_alive()
 
+    @property
+    def down_since(self) -> float | None:
+        return self._down_since
+
+    def span(self, path: Path) -> tuple[float, float] | None:
+        return self._spans.pop(path, None)
+
     def clip(self, start: float, end: float, out: Path) -> list[Path]:
         chosen = [s for s in self.segments() if s.end > start and s.start < end]
         if not chosen:
@@ -207,9 +248,16 @@ class SegmentRecorder(_Recorder):
         outputs = []
         groups = list(by_session.values())
         for n, segs in enumerate(groups, 1):
+            if self.mode == "pull" and segs[0].path.name == FIRST_PIECE:
+                # ffmpeg counts this one from when it connected, but it only has
+                # pictures from the next keyframe on.
+                if length := _length(segs[0].path):
+                    segs[0] = replace(segs[0], start=max(segs[0].start, segs[0].end - length))
             target = out if len(groups) == 1 else out.with_name(f"{out.stem}_part{n}{out.suffix}")
-            if self._concat(segs, max(start, segs[0].start), min(end, segs[-1].end), target):
+            first, last = max(start, segs[0].start), min(end, segs[-1].end)
+            if self._concat(segs, first, last, target):
                 outputs.append(target)
+                self._spans[target] = (first, last)
         return outputs
 
     def prune(self, keep_from: float) -> None:
@@ -244,7 +292,8 @@ class SegmentRecorder(_Recorder):
         seg_args = [
             "-f", "segment", "-segment_time", str(cfg.segment_seconds),
             "-reset_timestamps", "1",
-            "-segment_list", "segments.csv", "-segment_list_type", "csv",
+            "-segment_list", "segments.csv" if self.mode == "pipe" else "pipe:1",
+            "-segment_list_type", "csv",
             "seg_%06d.ts",
         ]
         if self.mode == "pipe":
@@ -264,24 +313,33 @@ class SegmentRecorder(_Recorder):
                     "-force_key_frames", "expr:gte(t,n_forced*1)", *seg_args]
             stdin = subprocess.PIPE
         else:
-            audio = True
+            audio = cfg.audio
             cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-y"]
             if str(self.url).lower().startswith(("rtsp://", "rtsps://")):
                 cmd += ["-rtsp_transport", self.rtsp_transport]
-            cmd += ["-i", str(self.url), "-map", "0:v:0", "-map", "0:a?", "-c", "copy", *seg_args]
+            cmd += ["-i", str(self.url), "-map", "0:v:0", *(["-map", "0:a?"] if audio else []),
+                    # Written as it comes: ffmpeg otherwise saves up 256 kB, which a
+                    # quiet picture at night takes many seconds to fill. That would
+                    # look like a stall to _watch_pull.
+                    "-c", "copy", "-segment_format_options", "flush_packets=1", *seg_args]
             stdin = subprocess.DEVNULL
         proc = subprocess.Popen(cmd, cwd=folder, stdin=stdin,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                                stdout=subprocess.DEVNULL if self.mode == "pipe" else subprocess.PIPE,
+                                stderr=subprocess.PIPE)
         now = time.monotonic()
         session = _Session(
             number=self._session_counter, folder=folder, proc=proc, started=now,
-            base=now if self.mode == "pull" else None, audio=audio, size=size,
+            base=None, audio=audio, size=size,
         )
+        if self.mode == "pull":
+            session.lines_reader = threading.Thread(target=_stamp_lines, args=(proc, session.lines), daemon=True)
+            session.lines_reader.start()
         threading.Thread(target=_drain, args=(proc, session.stderr_tail), daemon=True).start()
         self._sessions.append(session)
         self._current = session
-        log.info("recording session %d started (%s%s)", session.number, self.mode,
-                 ", with audio" if audio and self.mode == "pipe" else "")
+        log.log(logging.INFO if self._failures < 3 else logging.DEBUG,
+                "recording session %d started (%s%s)", session.number, self.mode,
+                ", with audio" if audio and self.mode == "pipe" else "")
         return session
 
     def _end_session(self, s: _Session) -> None:
@@ -299,6 +357,8 @@ class SegmentRecorder(_Recorder):
         except subprocess.TimeoutExpired:
             s.proc.kill()
             s.proc.wait()
+        if s.lines_reader is not None:
+            s.lines_reader.join(timeout=2)
         self._read_segment_list(s)
         if self._current is s:
             self._current = None
@@ -307,6 +367,8 @@ class SegmentRecorder(_Recorder):
         """Returns True if the session's ffmpeg has died (and handles it)."""
         if s.proc.poll() is None:
             return False
+        if s.lines_reader is not None:
+            s.lines_reader.join(timeout=2)
         tail = " | ".join(s.stderr_tail)
         early = time.monotonic() - s.started < EARLY_EXIT_SECONDS
         if self.mode == "pipe" and s.audio and early:
@@ -317,7 +379,8 @@ class SegmentRecorder(_Recorder):
                 "Microphone for your terminal app. ffmpeg: %s", tail,
             )
         else:
-            log.error("recording ffmpeg exited (code %s): %s", s.proc.returncode, tail)
+            self._failures = self._failures + 1 if early else 1
+            log.log(repeated(self._failures), "recording ffmpeg exited (code %s): %s", s.proc.returncode, tail)
         self._read_segment_list(s)
         self._current = None
         return True
@@ -363,16 +426,49 @@ class SegmentRecorder(_Recorder):
         while not self._closing.is_set():
             with self._lock:
                 s = self._start_session(None)
-            while not self._closing.is_set() and not self._check_exit(s):
-                if time.monotonic() - s.started > 30:
-                    backoff = 1.0
-                self._closing.wait(0.5)
-            if self._closing.is_set():
+            if self._watch_pull(s):
+                backoff = 1.0
+            if self._closing.wait(backoff):
                 break
-            self._closing.wait(backoff)
-            backoff = min(backoff * 2, 30.0)
+            backoff = min(backoff * 2, MAX_BACKOFF_SECONDS)
+
+    def _watch_pull(self, s: _Session) -> bool:
+        """Wait until a session is over, ending it if the stream has stalled.
+        Returns whether it ever recorded anything."""
+        written = progress = None  # what is on disk, and when that last changed
+        closed, closed_at = 0, s.started
+        while not self._closing.wait(0.5):
+            now = time.monotonic()
+            with self._lock:
+                if self._check_exit(s):
+                    self._down_since = self._down_since or progress or now
+                    break
+                self._read_segment_list(s)
+                count = s.lines_seen
+            if count != closed:
+                closed, closed_at = count, now
+            on_disk = _newest_piece(s.folder)
+            if on_disk is not None and on_disk != written:
+                written, progress, self._down_since = on_disk, now, None
+                self._failures = 0
+            quiet = now - (progress or s.started)
+            if quiet > (STALL_SECONDS if progress else START_SECONDS):
+                problem = f"no data from the stream for {quiet:.0f}s"
+            elif now - closed_at > max(NO_SEGMENT_SECONDS, 3 * self.cfg.segment_seconds):
+                problem = f"sound but no picture from the stream for {now - closed_at:.0f}s"
+            else:
+                continue
+            log.error("recording: %s; connecting again", problem)
+            self._down_since = self._down_since or progress or s.started
+            with self._lock:
+                self._end_session(s)
+            break
+        return progress is not None
 
     def _read_segment_list(self, s: _Session) -> None:
+        if self.mode == "pull":
+            self._read_stamped_lines(s)
+            return
         csv = s.folder / "segments.csv"
         if s.base is None or not csv.exists():
             return
@@ -390,15 +486,43 @@ class SegmentRecorder(_Recorder):
             except ValueError:
                 continue
 
+    def _read_stamped_lines(self, s: _Session) -> None:
+        while True:
+            try:
+                name, start, end, arrived = s.lines.get_nowait()
+            except queue.Empty:
+                return
+            s.lines_seen += 1
+            s.recent.append((name, start, end, arrived))
+            base = min(at - until for _, _, until, at in s.recent)
+            s.base = base
+            s.segments.append(Segment(s.folder / name, base + start, base + end, s.number))
+            # The delay may now be known better than when the last few were added.
+            # Only those: further back the camera's clock has drifted.
+            times = {s.folder / n: (a, b) for n, a, b, _ in s.recent}
+            for i in range(max(0, len(s.segments) - TIMING_WINDOW), len(s.segments)):
+                seg = s.segments[i]
+                if seg.path in times:
+                    a, b = times[seg.path]
+                    if base + a < seg.start:
+                        s.segments[i] = Segment(seg.path, base + a, base + b, s.number)
+
     def _concat(self, segs: list[Segment], start: float, end: float, out: Path) -> bool:
         out.parent.mkdir(parents=True, exist_ok=True)
         listing = self.buffer_dir / f"concat_{out.stem}.txt"
         listing.write_text("".join(f"file '{seg.path}'\n" for seg in segs))
-        offset = max(0.0, start - segs[0].start)
+        # A copied clip can only start on a keyframe. Given any other moment, ffmpeg
+        # skips to the next one, which can cost all of the pre-roll: go back instead.
+        offset, cut = _keyframe_before(segs[0].path, max(0.0, start - segs[0].start))
+        start = segs[0].start + offset
+        # Reads the first piece from its beginning and drops what comes before the cut.
+        # Seeking in the input instead (-ss before -i) fails on some small pieces, and
+        # ffmpeg then reports success and writes a clip without a picture.
+        skip = ["-ss", f"{cut:.3f}"] if cut > 0 else []
         cmd = [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-            "-f", "concat", "-safe", "0", "-ss", f"{offset:.3f}", "-t", f"{max(0.1, end - start):.3f}",
-            "-i", str(listing), "-map", "0", "-c", "copy", "-movflags", "+faststart", str(out),
+            "-f", "concat", "-safe", "0", "-i", str(listing), "-map", "0", "-c", "copy",
+            *skip, "-t", f"{max(0.1, end - start):.3f}", "-movflags", "+faststart", str(out),
         ]
         ok = _run_ffmpeg(cmd)
         listing.unlink(missing_ok=True)
@@ -409,7 +533,66 @@ def _drain(proc: subprocess.Popen, tail: deque) -> None:
     for raw in proc.stderr:
         line = raw.decode(errors="replace").strip()
         if line:
-            tail.append(line)
+            tail.append(redact_text(line))  # ffmpeg quotes the URL, password included
+
+
+def _stamp_lines(proc: subprocess.Popen, lines: queue.SimpleQueue) -> None:
+    """Note when each line of the segment list arrives. On its own thread, because
+    the moment matters."""
+    for raw in proc.stdout:
+        arrived = time.monotonic()
+        try:
+            name, start, end = raw.decode(errors="replace").strip().split(",")[:3]
+            lines.put((name, float(start), float(end), arrived))
+        except ValueError:
+            continue
+
+
+def _newest_piece(folder: Path) -> tuple[str, int] | None:
+    """Name and size of the file being written; None while there is no data."""
+    try:
+        newest = max((p for p in folder.glob("seg_*.ts")), key=lambda p: p.name, default=None)
+        size = newest.stat().st_size if newest else 0
+    except OSError:
+        return None
+    return (newest.name, size) if size else None
+
+
+def _length(piece: Path) -> float | None:
+    """Seconds of footage in a piece; None if that can't be told."""
+    try:
+        return float(subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(piece)],
+            capture_output=True, text=True, timeout=30,
+        ).stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def _keyframe_before(piece: Path, offset: float) -> tuple[float, float]:
+    """The last keyframe at or before `offset` seconds into a piece, and where to cut
+    to keep it. That is a little earlier if the camera sends frames out of order,
+    because ffmpeg goes by when a frame is decoded, not shown. Every piece starts
+    with a keyframe, so 0 is always safe."""
+    if offset <= 0:
+        return 0.0, 0.0
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "packet=pts_time,dts_time,flags:format=start_time", "-of", "csv=p=1", str(piece)],
+            capture_output=True, text=True, timeout=30,
+        ).stdout
+        keys, origin = [], 0.0
+        for line in out.splitlines():
+            kind, *values = line.split(",")
+            if kind == "packet" and "K" in values[2]:
+                keys.append((float(values[0]), float(values[1])))
+            elif kind == "format":
+                origin = float(values[0])
+        shown, decoded = max((k for k in keys if k[0] - origin <= offset + 0.02), default=(origin, origin))
+        return shown - origin, max(0.0, decoded - origin - 0.001)
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return 0.0, 0.0
 
 
 def _run_ffmpeg(cmd: list[str]) -> bool:
@@ -549,12 +732,14 @@ class ClipManager:
         paths = self.recorder.clip(job.start, job.end, out)
         for path in paths:
             self.clips_saved += 1
+            # Less than asked for if recording was interrupted.
+            start, end = self.recorder.span(path) or (job.start, job.end)
             self.events.emit(
                 "clip_saved", end_dt, incident=inc.id, part=inc.part, clip=str(path),
-                start=iso(start_dt), end=iso(end_dt),
-                duration_s=round(job.end - job.start, 1), visits=inc.visits,
+                start=iso(self.wall(start)), end=iso(self.wall(end)),
+                duration_s=round(end - start, 1), visits=inc.visits,
             )
-            log.info("saved clip %s (%.0fs)", path, job.end - job.start)
+            log.info("saved clip %s (%.0fs)", path, end - start)
 
 
 # -- retention -------------------------------------------------------------------

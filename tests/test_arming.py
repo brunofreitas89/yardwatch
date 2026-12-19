@@ -177,7 +177,7 @@ class FakeCamera:
     def __init__(self, frames, script):
         self.n, self.script = frames, script
 
-    def frames(self, stop):
+    def frames(self, stop, idle=None):
         for i in range(self.n):
             if i in self.script:
                 self.script[i]()

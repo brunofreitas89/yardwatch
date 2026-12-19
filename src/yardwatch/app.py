@@ -26,6 +26,8 @@ from .zone import AreaSet
 log = logging.getLogger("yardwatch")
 
 WINDOW = "yardwatch"
+# How often the loop looks around while the camera sends nothing.
+NO_FRAME_TICK_SECONDS = 0.25
 
 
 def build_alarm(cfg: AppConfig, mute: bool, walk_test: bool = False) -> Alarm:
@@ -114,9 +116,10 @@ def run(
     video_start: datetime | None = None,
 ) -> int:
     # Imported here so `--help` and config errors don't wait for torch to load.
-    from .annotate import FrameAnnotator, draw_arm_state, save_snapshot
+    from .annotate import FrameAnnotator, draw_arm_state, draw_problems, save_snapshot
     from .detector import PersonDetector
     from .events import EventLog, WallClock
+    from .outage import CAMERA, RECORDING, SIREN, Outage
     from .movement import MovementRecorder
     from .nightvision import NightVision
     from .recognise import PeopleRecorder
@@ -229,6 +232,59 @@ def run(
                 events.emit("arm_state", when, **new.fields(), **notes)
         arm, arm_day = new, when.date()
 
+    outages = {what: Outage(what, events, wall) for what in (CAMERA, RECORDING, SIREN)}
+    last_frame_at = clock()
+    last_picture: np.ndarray | None = None
+
+    def check_outages(ts: float, frame_arrived: bool) -> None:
+        nonlocal last_frame_at
+        if not source.is_live:
+            return
+        if frame_arrived:
+            last_frame_at = ts
+        outages[CAMERA].update(ts, None if frame_arrived else last_frame_at)
+        outages[RECORDING].update(ts, recorder.down_since)
+        problem = alarm.problem
+        outages[SIREN].update(ts, ts if problem else None, problem)
+
+    def log_alarm_end(step, ts: float) -> None:
+        log.info("state ALARMING -> %s (alarm lasted %.0fs)", step.state.value, machine.alarm_elapsed)
+        events.emit("alarm_end", wall(ts), duration_s=round(machine.alarm_elapsed, 1))
+
+    def show_picture(picture: np.ndarray, ts: float) -> bool:
+        """Draw the state on the preview and handle keys. False: quit."""
+        nonlocal last_arm_key
+        import cv2
+
+        draw_arm_state(picture, arm)
+        draw_problems(picture, [o.text for o in outages.values() if o.text])
+        cv2.imshow(WINDOW, picture)
+        key = cv2.waitKey(1) & 0xFF
+        if key in (ord("a"), ord("A")):
+            # A held key repeats; only the first press counts.
+            if time.monotonic() - last_arm_key > 0.7:
+                arming.choose(not arm.armed, wall(ts), "preview")
+            last_arm_key = time.monotonic()
+        if key in (ord("q"), 27):
+            log.info("quit from preview window")
+            return False
+        return True
+
+    def without_frame(ts: float) -> bool:
+        """The camera sends nothing. Time still passes for everything else: visits and
+        clips must end, a disarm must count, and the owner must see it. False: quit."""
+        follow_arming(ts)
+        visits.expire(ts)
+        step = machine.tick()
+        if step.previous is State.ALARMING and step.changed:
+            log_alarm_end(step, ts)
+        clips.update(ts, False, [])
+        check_outages(ts, frame_arrived=False)
+        if not show:
+            return True
+        picture = np.zeros((720, 1280, 3), np.uint8) if last_picture is None else last_picture // 2
+        return show_picture(picture, ts)
+
     meter = _FpsMeter(cfg.logging.fps_log_interval_seconds)
     detections = sv.Detections.empty()
     in_zone = np.zeros(0, dtype=bool)
@@ -240,10 +296,18 @@ def run(
     if source.is_live:
         arming.watch(silence=alarm.stop)
     try:
-        for frame in source.frames(stop):
+        for frame in source.frames(stop, idle=NO_FRAME_TICK_SECONDS):
+            if frame is None:
+                if not without_frame(clock()):
+                    break
+                meter.maybe_log(machine.state, night.log_mode)
+                if walk_test and triggers and machine.state is not State.ALARMING and clips.current_id is None:
+                    break
+                continue
             ts = frame.timestamp
             video_clock[0] = ts
             meter.frames += 1
+            check_outages(ts, frame_arrived=True)
             wh = frame.wh
 
             due = last_inferred is None or frame.index - last_inferred >= cfg.model.inference_every_n_frames
@@ -285,10 +349,7 @@ def run(
 
             if step.changed:
                 if step.previous is State.ALARMING:
-                    log.info(
-                        "state ALARMING -> %s (alarm lasted %.0fs)", step.state.value, machine.alarm_elapsed
-                    )
-                    events.emit("alarm_end", wall(ts), duration_s=round(machine.alarm_elapsed, 1))
+                    log_alarm_end(step, ts)
                 else:
                     log.info("state %s -> %s (hits=%d)", step.previous.value, step.state.value, machine.hits)
 
@@ -319,8 +380,6 @@ def run(
                 alarm.trigger(AlarmEvent(datetime.now(), int(in_zone.sum()), snapshot))
 
             if show:
-                import cv2
-
                 if annotated is None or view.show is not frame.image:
                     annotated = annotator.draw(
                         view.show, detections, in_zone, areas.polygons(wh), machine.state,
@@ -329,17 +388,9 @@ def run(
                         + (f"  {night.status}" if night.status else ""),
                         armed=arm.armed,
                     )
-                draw_arm_state(annotated, arm)
                 movement.draw(annotated)
-                cv2.imshow(WINDOW, annotated)
-                key = cv2.waitKey(1) & 0xFF
-                if key in (ord("a"), ord("A")):
-                    # A held key repeats; only the first press counts.
-                    if time.monotonic() - last_arm_key > 0.7:
-                        arming.choose(not arm.armed, wall(ts), "preview")
-                    last_arm_key = time.monotonic()
-                if key in (ord("q"), 27):
-                    log.info("quit from preview window")
+                last_picture = annotated
+                if not show_picture(annotated.copy(), ts):
                     break
 
             # Walk test ends once the alarm has fired, finished, and the clip's

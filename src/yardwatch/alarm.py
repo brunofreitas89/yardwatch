@@ -48,6 +48,11 @@ class Alarm(ABC):
         """Release resources at shutdown."""
         self.stop()
 
+    @property
+    def problem(self) -> str:
+        """What would keep this alarm from sounding right now; "" if nothing known."""
+        return ""
+
 
 class LogAlarm(Alarm):
     """Writes the alarm to the log. Used for --mute runs and as an audit trail."""
@@ -116,6 +121,10 @@ class CompositeAlarm(Alarm):
                 a.close()
             except Exception:
                 log.exception("alarm sink %s failed to close", type(a).__name__)
+
+    @property
+    def problem(self) -> str:
+        return "; ".join(p for a in self.alarms if (p := a.problem))
 
 
 class AfplayAlarm(Alarm):

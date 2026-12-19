@@ -195,7 +195,7 @@ def test_app_shows_enhanced_but_keeps_the_original_as_evidence(tmp_path, monkeyp
     class FakeSource:
         is_live = True
 
-        def frames(self, stop):
+        def frames(self, stop, idle=None):
             for i, img in enumerate(originals):
                 recorder_.feed(img)
                 yield Frame(i, img, i / 10)

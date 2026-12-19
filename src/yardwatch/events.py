@@ -11,6 +11,8 @@ LLM or grep. Event types:
     alarm_start  alarm_end
     clip_saved
     arm_state    (armed or disarmed, and why)
+    outage_start outage_end  (camera, recording or remote siren not working)
+    siren_fallback           (the remote siren didn't answer; this Mac sounded)
 """
 
 from __future__ import annotations

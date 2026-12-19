@@ -14,6 +14,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedSeq
+from ruamel.yaml.error import MarkedYAMLError
 
 
 class _Strict(BaseModel):
@@ -215,6 +216,9 @@ class NightVisionConfig(_Strict):
 
 
 class AppConfig(_Strict):
+    # Error messages must not quote values: `source` and `alarm.remote` have passwords.
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
     # Device index (0), rtsp:// URL, or a video file path.
     source: int | str = 0
     show_preview: bool = False
@@ -326,7 +330,13 @@ def load_config(path: Path) -> AppConfig:
     ensure_config(path)
     if not path.exists():
         raise FileNotFoundError(f"Config file not found: {path}")
-    raw = _migrate_legacy_zone(_yaml().load(path.read_text()) or {})
+    try:
+        raw = _migrate_legacy_zone(_yaml().load(path.read_text()) or {})
+    except MarkedYAMLError as e:
+        # Its own message quotes the line, and that may be the one with a password.
+        problem = (e.problem or "not valid YAML").split(" with value ")[0]  # duplicate keys
+        where = f", line {e.problem_mark.line + 1}" if e.problem_mark else ""
+        raise ValueError(f"{path.name}{where}: {problem}") from None
     cfg = AppConfig.model_validate(_to_plain(raw))
     return cfg.resolve_paths(path.parent.resolve())
 

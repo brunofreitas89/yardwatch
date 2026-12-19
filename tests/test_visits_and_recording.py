@@ -154,6 +154,9 @@ class FakeRecorder:
         self.clips.append((start, end, out))
         return [out]
 
+    def span(self, path):
+        return None
+
     def prune(self, keep_from):
         self.pruned.append(keep_from)
 

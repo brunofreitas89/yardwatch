@@ -25,6 +25,9 @@ Stack: [ultralytics](https://github.com/ultralytics/ultralytics) YOLO26n (on
 Apple MPS) · [supervision](https://github.com/roboflow/supervision) `PolygonZone`
 · OpenCV · macOS `afplay`.
 
+The webcam doesn't have to be plugged into this Mac: a Raspberry Pi can share it on
+your home network, and sound the siren there. See [pi/README.md](pi/README.md).
+
 ## Setup
 
 Requires macOS on Apple Silicon and [uv](https://docs.astral.sh/uv/).
@@ -411,7 +414,9 @@ When a person appears anywhere in view, yardwatch saves a clip:
   `recording.retention_days` (14) or the folder is over
   `recording.max_total_gb` (20 GB). Oldest go first.
 - **Other sources:** with an **RTSP camera**, ffmpeg records the stream
-  directly, including the camera's own audio if it has any. With a **video
+  directly, including the camera's own audio if it has any (and `recording.audio`
+  is on). A clip can start a little earlier than asked, as it has to start on a
+  keyframe. With a **video
   file** (test mode), clips are cut from the file.
 
 Recording needs `ffmpeg` (`brew install ffmpeg`). Without it, yardwatch logs an
@@ -447,6 +452,8 @@ sight for `tracking.visit_end_seconds` (5s). Each visit records:
 | `arm_state` | armed, cause (`manual`, `schedule`, ...), by, until; `cause_only` marks a new cause without a switch (the schedule taking over from a manual choice), `carried_over` the repeat at the start of each day. `run_start` has these fields too |
 | `alarm_start` / `alarm_end` | visits, people, snapshot, incident / duration_s |
 | `clip_saved` | incident, clip, start, end, duration_s, visits |
+| `outage_start` / `outage_end` | what (`camera`, `recording`, `siren`), start, reason / duration_s. `carried_over` marks the repeat at the start of each day |
+| `siren_fallback` | reason: the remote siren didn't play, so this Mac sounded |
 
 ### Daily report (for you or an LLM)
 
@@ -460,7 +467,8 @@ The report has a short summary, tables of alarms and visits with their paths
 and clip/thumbnail paths, and a "How to read this" section for an LLM reviewer.
 Leave that section out with `--no-legend`. The summary also says when the siren
 was armed and disarmed, and lists people who were in an alarm area while it was
-disarmed, so that doesn't look like a missed alarm.
+disarmed, so that doesn't look like a missed alarm. It also says when the camera
+was offline, when nothing was being recorded, and when the remote siren was down.
 
 Example row:
 
@@ -947,8 +955,21 @@ the view is different.
 
 - RTSP runs over TCP by default (`capture.rtsp_transport`), which is more reliable over Wi-Fi.
 - Passwords are hidden in the logs.
-- If the stream drops, yardwatch reconnects. It waits 1 s, then 2 s, 4 s and so
-  on, up to 30 s between tries. Every reconnect is logged.
+- If the stream drops, or stays connected but sends nothing, yardwatch
+  reconnects: detection and recording each on their own. It waits 1 s, then 2 s and
+  so on between tries, up to `capture.reconnect_max_backoff_seconds`. That is 5 in
+  `config.example.yaml`, but 30 if your `config.yaml` is older: change it there.
+- **While the camera is gone**, the preview shows CAMERA LOST since when, and the
+  activity log and the report have the time it went and came back. Arming, the
+  siren and open clips carry on normally.
+- If it doesn't connect, the log says why: wrong password, wrong address, nothing
+  listening, no stream. `yardwatch-check` does too.
+- The stream needs a keyframe ("I-frame") every second or two, or clips start
+  earlier than asked. `yardwatch-check` warns above 5 s.
+- macOS has to let your terminal app use the local network (System Settings >
+  Privacy & Security > Local Network).
+- No RTSP camera, but a webcam and a Raspberry Pi or old computer?
+  See [pi/README.md](pi/README.md).
 - An IR-capable outdoor IP camera is the real fix for night-time. A webcam
   behind window glass sees reflections and has no night vision.
 
@@ -993,6 +1014,11 @@ Covered without a camera:
   calibration window, maps and exports
 - people: the matching rules, height, the database, corrections, forgetting,
   the command and the report, with a stand-in for the models
+- network cameras: reconnecting, stalled streams (with a real ffmpeg stream), clip
+  timing, outages in the preview, log and report, and that passwords stay hidden
+- the remote siren: yardwatch's side against the real `pi/siren.py`, with a message
+  broker that breaks and a speaker that swallows the sound
+- the Pi's webcam and speaker detection, from canned tool output
 
 ## Project layout
 
@@ -1010,6 +1036,7 @@ src/yardwatch/
   check.py                  readiness and permission check (yardwatch-check)
   config.py                 pydantic config models, comment-preserving save
   source.py                 camera / RTSP / file sources, reconnect, latest-frame reader
+  outage.py                 notices and reports a lost camera, recording or siren
   detector.py               YOLO + ByteTrack → supervision Detections with track IDs
   trackers/bytetrack.yaml   tracker settings (longer lost-track buffer)
   nightvision.py            dark-picture switch and brightening (detection, preview)
@@ -1046,7 +1073,23 @@ Subclass `yardwatch.alarm.Alarm`. Implement `trigger(event)`, which must return
 quickly, so do slow network work in a thread, and `stop()`. Then add it in
 `build_alarm()` in `app.py`. `AlarmEvent` carries the time, the number of people
 in the zone, and the snapshot path. `CompositeAlarm` keeps one failing sink from
-affecting the others.
+affecting the others. If your sink can fail while idle, say so in its `problem`
+property, and the preview, the log and the report show it.
+
+### What a Linux port would need
+
+yardwatch runs only on macOS; just the scripts in `pi/` are for Linux. A port would
+have to replace:
+
+- `afplay` (siren and chirp) and the `osascript` volume control, in `alarm.py`
+- `avfoundation`, for a camera and microphone plugged into the computer itself
+  (`source.py`, `recorder.py`, `check.py`)
+- `h264_videotoolbox`, the Mac's hardware encoder, for recording a local camera
+  (`recorder.py`). Network cameras are copied as they are and don't need it
+- Apple MPS for detection. `model.device` only knows `mps` and `cpu`; an NVIDIA card
+  would need `cuda` added, and the CUDA build of torch
+- the macOS-only parts of `yardwatch-check` (privacy permissions, `pmset`) and
+  `caffeinate`
 
 ## Updating
 

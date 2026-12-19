@@ -13,13 +13,14 @@ whether it has moved and nudge it back into place. Then:
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 
 import cv2
 import numpy as np
 
 from .config import AppConfig, load_config
-from .source import open_capture, parse_source
+from .source import LiveView, explain_stream, open_capture, parse_source
 from .zone import to_pixels
 from .zone_tool import _fit, draw_others, edit_area
 
@@ -56,20 +57,24 @@ def check_areas(config_path: Path, source: int | str, reference: Path) -> bool:
     """
     cfg = load_config(config_path)
     spec = parse_source(source)
-    cap = open_capture(spec, cfg.capture)
+    # A network stream goes on while somebody draws, so it needs reading all the time.
+    stream = spec.kind == "stream"
+    cap = LiveView(spec, cfg.capture) if stream else open_capture(spec, cfg.capture)
     if not cap.isOpened():
-        raise RuntimeError(
-            f"Cannot open source {spec.describe()} for the area check. For a camera on macOS, grant "
-            "camera access to your terminal app in System Settings > Privacy & Security > Camera."
-        )
+        cap.release()
+        raise RuntimeError(f"Cannot open source {spec.describe()} for the area check. " + (
+            explain_stream(str(spec.target), cfg.capture.rtsp_transport) if stream else
+            "For a camera on macOS, grant camera access to your terminal app in "
+            "System Settings > Privacy & Security > Camera."))
     last: np.ndarray | None = None
+    last_at = time.monotonic()
     note = ""
     try:
         cv2.namedWindow(WINDOW, cv2.WINDOW_AUTOSIZE)
         while True:
             ok, img = cap.read()
             if ok and img is not None:
-                last = img
+                last, last_at = img, time.monotonic()
             elif spec.kind == "file" and last is not None:
                 pass  # video files: keep showing the last frame
             if last is None:
@@ -88,6 +93,8 @@ def check_areas(config_path: Path, source: int | str, reference: Path) -> bool:
                     f"{i}={a.name}" for i, a in enumerate(cfg.areas[:9], start=1)))
             if note:
                 lines.append(note)
+            if stream and time.monotonic() - last_at > 3:
+                lines.append("CAMERA LOST: this picture is old. Trying to connect again...")
             cv2.imshow(WINDOW, _overlay(last, cfg, lines))
             key = cv2.waitKey(1 if spec.kind != "file" else 30) & 0xFF
 

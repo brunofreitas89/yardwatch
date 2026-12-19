@@ -6,7 +6,8 @@
 # them across; `uv run yardwatch-check` lists any you're missing.
 
 # Video source: a camera index (0 = first camera), an rtsp:// URL,
-# or a path to a video file (for testing).
+# or a path to a video file (for testing). For a webcam on a Raspberry Pi, see
+# pi/README.md: its installer prints the line to put here.
 source: 0
 
 # Open a preview window by default (same as passing --show).
@@ -22,7 +23,9 @@ capture:
   open_timeout_seconds: 10
   read_timeout_seconds: 10
   reconnect_initial_backoff_seconds: 1
-  reconnect_max_backoff_seconds: 30
+  # Longest wait between two tries to reach a camera that has gone. Nothing is
+  # watched in that time, and trying costs nothing on a home network.
+  reconnect_max_backoff_seconds: 5
 
 model:
   # Downloaded automatically on first run.

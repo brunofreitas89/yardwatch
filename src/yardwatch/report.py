@@ -40,6 +40,8 @@ LEGEND = """\
   "(unconfirmed)" means it isn't certain (yet) that the camera was where it was calibrated.
 - **Clip**: video (with audio when available) covering the visit, including a few seconds before
   and after. One clip can contain several visits.
+- **Camera offline / Not recording / Remote siren down**: part of the system didn't work then. While the
+  camera was offline nobody could be detected, so no visits in that time means nothing.
 - **Monitoring**: periods when the system was running. Nothing is recorded outside them.
 """
 
@@ -111,6 +113,43 @@ def arming_periods(events: list[dict]) -> list[tuple[bool, str, str]]:
     return periods
 
 
+OUTAGE_LABELS = {"camera": "**Camera offline** (nothing detected)", "recording": "**Not recording**",
+                 "siren": "Remote siren down"}
+
+
+def outages(events: list[dict]) -> list[tuple[str, str]]:
+    """(what, "start–end (length)") for each time part of the system didn't work."""
+    found = []
+    open_: dict[str, dict] = {}
+
+    def add(what: str, start: str, end: str | None, unfinished: str = "end of log") -> None:
+        length = ""
+        if end:
+            seconds = (datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds()
+            length = f" ({_dur(seconds)})"
+        found.append((what, f"{_t(start)}–{_t(end) if end else unfinished}{length}"))
+
+    for e in events:
+        if e["type"] == "outage_start":
+            # Carried over from the day before: count from where this log has it.
+            start = e["ts"] if e.get("carried_over") else e["start"]
+            open_.setdefault(e["what"], {"start": start})
+        elif e["type"] == "outage_end":
+            start = open_.pop(e["what"], {"start": e["start"]})["start"]
+            add(e["what"], start, e["ts"])
+        elif e["type"] == "run_stop":
+            for what, o in open_.items():
+                add(what, o["start"], e["ts"])
+            open_.clear()
+        elif e["type"] == "run_start":  # no stop before it: the last run crashed
+            for what, o in open_.items():
+                add(what, o["start"], None, "crash")
+            open_.clear()
+    for what, o in open_.items():
+        add(what, o["start"], None)
+    return found
+
+
 def walked_distances(folder: Path, visit_ids: list[str]) -> dict[str, Distance]:
     """Distance per visit from the movement database. The report never fails over it."""
     try:
@@ -169,6 +208,15 @@ def render_day(events: list[dict], day: date, base: Path, walked: dict[str, Dist
         periods.append(f"{_t(r['ts'])}–{_t(stop['ts']) if stop else 'end of log'}")
     if periods:
         lines.append(f"- Monitoring: {', '.join(periods)}")
+    down = outages(events)
+    for what, label in OUTAGE_LABELS.items():
+        spans = [span for w, span in down if w == what]
+        if spans:
+            lines.append(f"- {label}: {', '.join(spans)}")
+    fallbacks = [e for e in events if e["type"] == "siren_fallback"]
+    if fallbacks:
+        lines.append("- The remote siren failed during an alarm, so the Mac had to sound: "
+                     + ", ".join(f"{_t(e['ts'])} ({e.get('reason')})" for e in fallbacks))
     arming = arming_periods(events)
     for armed, label in ((True, "Armed"), (False, "Disarmed (no siren)")):
         spans = [f"{span} ({why})" for a, span, why in arming if a is armed]

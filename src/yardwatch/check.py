@@ -31,7 +31,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .config import AppConfig, load_config, missing_settings
-from .source import SourceSpec, open_capture, parse_source
+from .source import SourceSpec, explain_stream, open_capture, parse_source
 
 PASS, WARN, FAIL, SKIP = "PASS", "WARN", "FAIL", "SKIP"
 COLORS = {PASS: "32", WARN: "33", FAIL: "31", SKIP: "90"}
@@ -185,7 +185,7 @@ def check_camera(spec: SourceSpec, cfg: AppConfig) -> Result:
     try:
         if not cap.isOpened():
             hint = PERMISSION_HINT.format(what="Camera") if spec.kind == "device" else \
-                "Check the URL, user/password and that the camera is on the network"
+                explain_stream(str(spec.target), cfg.capture.rtsp_transport)
             return Result(FAIL, f"cannot open {spec.describe()}", hint)
         frame = None
         for _ in range(60):  # let exposure settle; first frames are often black
@@ -194,7 +194,8 @@ def check_camera(spec: SourceSpec, cfg: AppConfig) -> Result:
                 frame = img
         if frame is None:
             return Result(FAIL, f"{spec.describe()} opened but sent no frames",
-                          PERMISSION_HINT.format(what="Camera") if spec.kind == "device" else "")
+                          PERMISSION_HINT.format(what="Camera") if spec.kind == "device"
+                          else explain_stream(str(spec.target), cfg.capture.rtsp_transport))
         t0, n = time.monotonic(), 0
         while time.monotonic() - t0 < 2:
             if cap.read()[0]:
@@ -318,7 +319,12 @@ def check_recording(spec: SourceSpec, cfg: AppConfig, out_dir: Path, seconds: fl
     else:
         print(f"  Recording a {seconds:.0f}s clip...", flush=True)
     try:
-        time.sleep(1.5)  # camera and ffmpeg start-up
+        if spec.kind == "device":
+            time.sleep(1.5)  # camera and ffmpeg start-up
+        else:  # connecting takes as long as it takes
+            connected_by = time.monotonic() + 30
+            while not recorder.segments() and time.monotonic() < connected_by:
+                time.sleep(0.1)
         t0 = time.monotonic()
         time.sleep(seconds)
         t1 = time.monotonic()
@@ -348,10 +354,15 @@ def check_recording(spec: SourceSpec, cfg: AppConfig, out_dir: Path, seconds: fl
     detail = f"{duration:.1f}s clip saved: {shown}"
     if not has_video or duration < seconds * 0.6:
         return Result(FAIL, f"clip is broken or too short ({duration:.1f}s, video={has_video}): {shown}")
+    if spec.kind == "stream" and (gap := _keyframe_gap(clip)) > 5:
+        return Result(WARN, f"{detail}, but the camera sends a keyframe only every {gap:.0f}s",
+                      "Clips can only start on one, so they may start that much too early.\n"
+                      "Set the camera's keyframe (or I-frame, GOP) interval to 1 or 2 seconds")
     if cfg.recording.audio:
         if not has_audio:
             hint = PERMISSION_HINT.format(what="Microphone") if spec.kind == "device" else \
-                "This camera stream has no audio track"
+                ("This camera stream has no sound. For a webcam shared by pi/install.sh: is its microphone\n"
+                 "listed when you run the installer again? Other cameras: turn its audio on, as AAC")
             return Result(WARN, detail + " (video only, no sound)", hint)
         _, peak = _volume(_ffmpeg(["-i", str(clip), "-map", "0:a", "-af", "volumedetect",
                                    "-f", "null", "-"], timeout=30).stderr)
@@ -362,8 +373,18 @@ def check_recording(spec: SourceSpec, cfg: AppConfig, out_dir: Path, seconds: fl
     return Result(PASS, detail + ". Open it to check the picture and sound.")
 
 
+def _keyframe_gap(clip: Path) -> float:
+    """Longest time between keyframes in a clip, in seconds."""
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time,flags",
+                          "-of", "csv=p=0", str(clip)], capture_output=True, text=True, timeout=30).stdout
+    rows = [line.split(",") for line in out.splitlines()]
+    times = sorted(float(r[0]) for r in rows if len(r) > 1 and r[0] != "N/A")
+    keys = sorted(float(r[0]) for r in rows if len(r) > 1 and r[0] != "N/A" and "K" in r[1])
+    return max((b - a for a, b in zip(keys, [*keys[1:], times[-1]])), default=0.0) if times else 0.0
+
+
 def check_alarm(cfg: AppConfig, mode: str) -> Result:
-    from .alarm import AfplayAlarm, AlarmEvent
+    from .alarm import AfplayAlarm, AlarmEvent, CompositeAlarm
 
     sound = cfg.alarm.sound_file
     if not sound.exists():
