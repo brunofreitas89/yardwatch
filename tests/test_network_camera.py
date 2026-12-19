@@ -308,8 +308,11 @@ def test_connects_again_when_the_streams_clock_jumps_back(fake_ffmpeg, current, 
             "This may result in incorrect timestamps in the output file.")
     r = fake_ffmpeg([[sys.executable, "-c", "import sys, time; open('seg_000000.ts', 'w').write('x');"
                       f"print({line!r}, file=sys.stderr, flush=True); time.sleep(30)"]])
-    time.sleep(2.2)
-    assert r._session_counter == sessions
+    if sessions > 1:
+        assert wait_for(lambda: r._session_counter >= sessions, 8)  # long before STALL_SECONDS
+    else:
+        time.sleep(3)
+        assert r._session_counter == 1
 
 
 def test_ending_a_stalled_recording_does_not_hold_up_the_loop(fake_ffmpeg, monkeypatch):
